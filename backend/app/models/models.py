@@ -1,0 +1,343 @@
+import enum
+from datetime import date, datetime
+from decimal import Decimal
+from sqlalchemy import Boolean, Date, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.database import Base
+
+
+class InvoiceStatus(str, enum.Enum):
+    DRAFT = "draft"
+    ISSUED = "issued"
+    CANCELLED = "cancelled"
+
+
+class VoucherSeriesKind(str, enum.Enum):
+    INVOICE = "INVOICE"
+    BR = "BR"
+    CR = "CR"
+    ADV = "ADV"
+    ADJ = "ADJ"
+
+
+class BalanceType(str, enum.Enum):
+    DR = "DR"
+    CR = "CR"
+
+
+class PaymentMode(str, enum.Enum):
+    CASH = "CASH"
+    BANK_TRANSFER = "BANK_TRANSFER"
+    UPI = "UPI"
+    CHEQUE = "CHEQUE"
+    OTHER = "OTHER"
+
+
+class PaymentStatus(str, enum.Enum):
+    RECORDED = "RECORDED"
+    REVERSED = "REVERSED"
+
+
+class SettlementStatus(str, enum.Enum):
+    PARTIAL = "PARTIAL"
+    FULL_SETTLEMENT = "FULL_SETTLEMENT"
+    OVERPAYMENT_SPLIT = "OVERPAYMENT_SPLIT"
+    ADVANCE = "ADVANCE"
+
+
+class TransactionEntryType(str, enum.Enum):
+    OPENING_BALANCE = "OPENING_BALANCE"
+    INVOICE = "INVOICE"
+    PAYMENT = "PAYMENT"
+    ADVANCE = "ADVANCE"
+    ADJUSTMENT = "ADJUSTMENT"
+    REVERSAL = "REVERSAL"
+
+
+class AdjustmentType(str, enum.Enum):
+    OPENING_BALANCE_ADJUSTMENT = "OPENING_BALANCE_ADJUSTMENT"
+    INVOICE_CANCELLATION = "INVOICE_CANCELLATION"
+    PAYMENT_REVERSAL = "PAYMENT_REVERSAL"
+    MANUAL_ADJUSTMENT = "MANUAL_ADJUSTMENT"
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    full_name: Mapped[str] = mapped_column(String(150))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    business: Mapped["Business|None"] = relationship(back_populates="owner", uselist=False)
+
+
+class Business(Base):
+    __tablename__ = "businesses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    name: Mapped[str] = mapped_column(String(200))
+    gstin: Mapped[str | None] = mapped_column(String(15))
+    address: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(80))
+    state_code: Mapped[str] = mapped_column(String(2))
+    phone: Mapped[str | None] = mapped_column(String(50))
+    email: Mapped[str | None] = mapped_column(String(255))
+    logo_path: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    owner = relationship("User", back_populates="business")
+    settings = relationship("BusinessSettings", back_populates="business", uselist=False, cascade="all, delete-orphan")
+    products = relationship("Product", back_populates="business")
+    customers = relationship("Customer", back_populates="business")
+
+
+class BusinessSettings(Base):
+    __tablename__ = "business_settings"
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), primary_key=True)
+    bank_name: Mapped[str | None] = mapped_column(String(150))
+    account_number: Mapped[str | None] = mapped_column(String(80))
+    ifsc_code: Mapped[str | None] = mapped_column(String(20))
+    branch: Mapped[str | None] = mapped_column(String(150))
+    invoice_prefix: Mapped[str] = mapped_column(String(20), default="INV")
+    next_invoice_number: Mapped[int] = mapped_column(Integer, default=1)
+    invoice_type: Mapped[str] = mapped_column(String(20), default="CREDIT")
+    terms: Mapped[str | None] = mapped_column(Text)
+    default_place_of_supply: Mapped[str | None] = mapped_column(String(150))
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
+    voucher_prefix: Mapped[str] = mapped_column(String(20), default="GST")
+    active_financial_year: Mapped[str] = mapped_column(String(10), default="26-27")
+    voucher_padding: Mapped[int] = mapped_column(Integer, default=0)
+    business = relationship("Business", back_populates="settings")
+
+
+class Product(Base):
+    __tablename__ = "products"
+    __table_args__ = (Index("ix_products_business_name", "business_id", "name"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text)
+    hsn_code: Mapped[str | None] = mapped_column(String(20))
+    product_type: Mapped[str | None] = mapped_column(String(60))
+    unit: Mapped[str] = mapped_column(String(20), default="Nos")
+    default_rate: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    gst_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    business = relationship("Business", back_populates="products")
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    __table_args__ = (
+        Index("ix_customers_business_name", "business_id", "company_name"),
+        Index("ix_customers_business_area", "business_id", "area"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    company_name: Mapped[str] = mapped_column(String(200))
+    billing_address: Mapped[str] = mapped_column(Text)
+    gstin: Mapped[str | None] = mapped_column(String(15))
+    state: Mapped[str] = mapped_column(String(80))
+    state_code: Mapped[str] = mapped_column(String(2))
+    area: Mapped[str | None] = mapped_column(String(120))
+    phone: Mapped[str | None] = mapped_column(String(50))
+    email: Mapped[str | None] = mapped_column(String(255))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    deactivated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    business = relationship("Business", back_populates="customers")
+
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    __table_args__ = (
+        UniqueConstraint("business_id", "number", name="uq_invoice_business_number"),
+        Index("ix_invoices_business_status", "business_id", "status"),
+        Index("ix_invoices_business_fy_date", "business_id", "financial_year", "issue_date"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"))
+    number: Mapped[str | None] = mapped_column(String(50))
+    financial_year: Mapped[str | None] = mapped_column(String(10), index=True)
+    voucher_type: Mapped[str | None] = mapped_column(String(40), index=True)
+    voucher_number: Mapped[str | None] = mapped_column(String(40))
+    issue_date: Mapped[date] = mapped_column(Date, default=date.today)
+    status: Mapped[InvoiceStatus] = mapped_column(Enum(InvoiceStatus), default=InvoiceStatus.DRAFT)
+    customer_snapshot: Mapped[str] = mapped_column(Text)
+    business_snapshot: Mapped[str] = mapped_column(Text)
+    place_of_supply: Mapped[str] = mapped_column(String(150))
+    dc_number: Mapped[str | None] = mapped_column(String(60))
+    dc_date: Mapped[date | None] = mapped_column(Date)
+    lr_number: Mapped[str | None] = mapped_column(String(60))
+    transport: Mapped[str | None] = mapped_column(String(150))
+    vehicle_number: Mapped[str | None] = mapped_column(String(40))
+    delivery_place: Mapped[str | None] = mapped_column(String(150))
+    taxable_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    cgst_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    sgst_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    igst_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    grand_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    amount_words: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    issued_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    items = relationship("InvoiceItem", back_populates="invoice", cascade="all, delete-orphan")
+
+
+class InvoiceItem(Base):
+    __tablename__ = "invoice_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    product_snapshot: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text)
+    hsn_code: Mapped[str | None] = mapped_column(String(20))
+    unit: Mapped[str] = mapped_column(String(20))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
+    rate: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    gst_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    taxable_value: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    cgst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    sgst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    igst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    invoice = relationship("Invoice", back_populates="items")
+
+
+class InvoiceTemplate(Base):
+    __tablename__ = "invoice_templates"
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), primary_key=True)
+    original_filename: Mapped[str] = mapped_column(String(255))
+    storage_path: Mapped[str] = mapped_column(String(500))
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class VoucherSeries(Base):
+    __tablename__ = "voucher_series"
+    __table_args__ = (
+        UniqueConstraint("business_id", "series_kind", "prefix", "financial_year", name="uq_voucher_series_biz_kind_prefix_fy"),
+        Index("ix_voucher_series_biz_kind_fy", "business_id", "series_kind", "financial_year"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    series_kind: Mapped[VoucherSeriesKind] = mapped_column(Enum(VoucherSeriesKind))
+    prefix: Mapped[str] = mapped_column(String(20))
+    financial_year: Mapped[str] = mapped_column(String(10), default="ALL")
+    starting_number: Mapped[int] = mapped_column(Integer, default=1)
+    next_number: Mapped[int] = mapped_column(Integer, default=1)
+    padding: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class OpeningBalance(Base):
+    __tablename__ = "opening_balances"
+    __table_args__ = (
+        UniqueConstraint("business_id", "customer_id", name="uq_opening_balance_biz_customer"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    balance_type: Mapped[BalanceType] = mapped_column(Enum(BalanceType))
+    effective_date: Mapped[date] = mapped_column(Date)
+    financial_year: Mapped[str] = mapped_column(String(10))
+    narration: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class PaymentReceipt(Base):
+    __tablename__ = "payment_receipts"
+    __table_args__ = (
+        UniqueConstraint("business_id", "voucher_type", "voucher_number", name="uq_payment_biz_voucher"),
+        UniqueConstraint("business_id", "idempotency_key", name="uq_payment_biz_idempotency"),
+        Index("ix_payment_biz_cust_date", "business_id", "customer_id", "receipt_date"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    receipt_date: Mapped[date] = mapped_column(Date, index=True)
+    financial_year: Mapped[str] = mapped_column(String(10), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    payment_mode: Mapped[PaymentMode] = mapped_column(Enum(PaymentMode))
+    account_name: Mapped[str] = mapped_column(String(150))
+    transaction_reference: Mapped[str | None] = mapped_column(String(150))
+    narration: Mapped[str | None] = mapped_column(Text)
+    voucher_type: Mapped[str] = mapped_column(String(40), index=True)
+    voucher_number: Mapped[str] = mapped_column(String(40))
+    settlement_status: Mapped[SettlementStatus] = mapped_column(Enum(SettlementStatus))
+    allocated_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    excess_advance_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100))
+    status: Mapped[PaymentStatus] = mapped_column(Enum(PaymentStatus), default=PaymentStatus.RECORDED)
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    reversal_reason: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    allocations = relationship("PaymentAllocation", back_populates="payment_receipt", cascade="all, delete-orphan")
+
+
+class PaymentAllocation(Base):
+    __tablename__ = "payment_allocations"
+    __table_args__ = (
+        UniqueConstraint("payment_receipt_id", "invoice_id", name="uq_allocation_payment_invoice"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    payment_receipt_id: Mapped[int] = mapped_column(ForeignKey("payment_receipts.id"), index=True)
+    invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id"), index=True)
+    allocated_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    payment_receipt = relationship("PaymentReceipt", back_populates="allocations")
+    invoice = relationship("Invoice")
+
+
+class FinancialAdjustment(Base):
+    __tablename__ = "financial_adjustments"
+    __table_args__ = (
+        Index("ix_fin_adj_biz_cust_date", "business_id", "customer_id", "adjustment_date"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    adjustment_date: Mapped[date] = mapped_column(Date, index=True)
+    financial_year: Mapped[str] = mapped_column(String(10))
+    adjustment_type: Mapped[AdjustmentType] = mapped_column(Enum(AdjustmentType))
+    debit_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    credit_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    voucher_type: Mapped[str] = mapped_column(String(40))
+    voucher_number: Mapped[str] = mapped_column(String(40))
+    reference_type: Mapped[str | None] = mapped_column(String(40))
+    reference_id: Mapped[int | None] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class CustomerTransaction(Base):
+    __tablename__ = "customer_transactions"
+    __table_args__ = (
+        Index("ix_cust_txn_ledger", "business_id", "customer_id", "transaction_date", "id"),
+        Index("ix_cust_txn_biz_fy", "business_id", "financial_year"),
+        UniqueConstraint("business_id", "voucher_type", "voucher_number", "entry_type", name="uq_cust_txn_biz_voucher_entry"),
+        UniqueConstraint("source_type", "source_id", "entry_type", name="uq_cust_txn_source_entry"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    transaction_date: Mapped[date] = mapped_column(Date, index=True)
+    financial_year: Mapped[str] = mapped_column(String(10), index=True)
+    entry_type: Mapped[TransactionEntryType] = mapped_column(Enum(TransactionEntryType))
+    voucher_type: Mapped[str] = mapped_column(String(40), index=True)
+    voucher_number: Mapped[str] = mapped_column(String(40))
+    debit_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    credit_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    narration: Mapped[str] = mapped_column(Text)
+    source_type: Mapped[str] = mapped_column(String(40))
+    source_id: Mapped[int] = mapped_column(Integer)
+    invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoices.id"), index=True)
+    payment_receipt_id: Mapped[int | None] = mapped_column(ForeignKey("payment_receipts.id"), index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

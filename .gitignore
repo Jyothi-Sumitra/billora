@@ -1,0 +1,14 @@
+.env
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.db
+*.log
+*.tsbuildinfo
+backend/uploads/
+node_modules/
+dist/
+*.pdf
+!.gitkeep

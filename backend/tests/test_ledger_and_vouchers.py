@@ -1,0 +1,727 @@
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfReader
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.core.database import Base, get_db
+from app.main import app
+from app.models import Business, Customer, Invoice, InvoiceStatus
+from app.pdf.invoice import render_invoice
+
+
+@pytest.fixture()
+def test_ctx():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    yield client, TestingSessionLocal
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+
+
+def _setup_business(client: TestClient, email: str, name: str, state_code: str = "37"):
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "Password123!", "full_name": f"Owner {name}"},
+    )
+    assert reg.status_code == 200, reg.text
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    biz = client.post(
+        "/api/business",
+        headers=headers,
+        json={
+            "name": name,
+            "gstin": "37AVIPV0643F1ZF",
+            "address": "Vijayawada",
+            "state": "Andhra Pradesh",
+            "state_code": state_code,
+            "invoice_prefix": "GST",
+            "starting_invoice_number": 505,
+        },
+    )
+    assert biz.status_code == 200, biz.text
+    return headers
+
+
+def _create_customer(client: TestClient, headers: dict, name: str, area: str = "VIJAYAWADA", state_code: str = "37"):
+    r = client.post(
+        "/api/customers",
+        headers=headers,
+        json={
+            "company_name": name,
+            "billing_address": "MG Road",
+            "gstin": "37AAFCL5757M1ZU",
+            "state": "Andhra Pradesh",
+            "state_code": state_code,
+            "area": area,
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _create_product(client: TestClient, headers: dict, name: str = "OPD Books", rate: str = "50000.00", gst: str = "0"):
+    r = client.post(
+        "/api/products",
+        headers=headers,
+        json={
+            "name": name,
+            "description": name,
+            "hsn_code": "4901",
+            "unit": "Nos",
+            "default_rate": rate,
+            "gst_rate": gst,
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _issue_invoice(client: TestClient, headers: dict, customer_id: int, product_id: int, qty: str, rate: str, issue_date: str):
+    d = client.post(
+        "/api/invoices",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "issue_date": issue_date,
+            "items": [{"product_id": product_id, "quantity": qty, "rate": rate}],
+        },
+    )
+    assert d.status_code == 200, d.text
+    inv_id = d.json()["id"]
+    iss = client.post(f"/api/invoices/{inv_id}/issue", headers=headers)
+    assert iss.status_code == 200, iss.text
+    return iss.json()
+
+
+def test_scenarios_a_b_c_d_and_voucher_series(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "owner@jk.com", "JK Enterprises")
+
+    # Configure voucher series GST/26-27 starting at 505
+    vs = client.post(
+        "/api/voucher-series",
+        headers=h,
+        json={"series_kind": "INVOICE", "prefix": "GST", "financial_year": "26-27", "starting_number": 505, "padding": 0},
+    )
+    assert vs.status_code == 200, vs.text
+
+    c1 = _create_customer(client, h, "Andhra Hospitals Pvt Ltd", area="VIJAYAWADA")
+    c2 = _create_customer(client, h, "Ladia Diamonds Pvt Ltd", area="GUNTUR")
+    p = _create_product(client, h, "OPD Books", "50000.00", "0")
+
+    # Scenario A: Invoice generated for 50,000 -> GST/26-27/505, Debit 50,000, Outstanding 50,000 Dr
+    inv1 = _issue_invoice(client, h, c1["id"], p["id"], "1", "50000.00", "2026-04-10")
+    assert inv1["number"] == "GST/26-27/505"
+    assert inv1["voucher_type"] == "GST/26-27"
+    assert inv1["voucher_number"] == "505"
+
+    led = client.get(f"/api/customers/{c1['id']}/ledger", headers=h).json()
+    assert led["summary"]["closing_balance"] == "50000.00"
+    assert led["summary"]["closing_balance_display"] == "50000.00 Dr"
+    assert led["transactions"][0]["voucher_type"] == "GST/26-27"
+
+    # Scenario B: Partial payment 20,000 -> Credit 20,000, Voucher type GST/26-27 (NOT BR/CR), Outstanding 30,000 Dr
+    pmt1 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c1["id"],
+            "receipt_date": "2026-04-15",
+            "amount": "20000.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI A/c",
+            "transaction_reference": "UTR1",
+            "allocations": [{"invoice_id": inv1["id"], "amount": "20000.00"}],
+        },
+    )
+    assert pmt1.status_code == 200, pmt1.text
+    p1 = pmt1.json()
+    assert p1["voucher_type"] == "GST/26-27"
+    assert p1["settlement_status"] == "PARTIAL"
+
+    led = client.get(f"/api/customers/{c1['id']}/ledger", headers=h).json()
+    assert led["summary"]["closing_balance"] == "30000.00"
+    assert led["transactions"][-1]["voucher_type"] == "GST/26-27"
+
+    # Scenario C: Final payment 30,000 via Bank -> BR, Outstanding 0.00
+    pmt2 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c1["id"],
+            "receipt_date": "2026-04-20",
+            "amount": "30000.00",
+            "payment_mode": "UPI",
+            "account_name": "SBI A/c",
+            "allocations": [{"invoice_id": inv1["id"], "amount": "30000.00"}],
+        },
+    )
+    assert pmt2.status_code == 200, pmt2.text
+    p2 = pmt2.json()
+    assert p2["voucher_type"] == "BR"
+    assert p2["settlement_status"] == "FULL_SETTLEMENT"
+
+    led = client.get(f"/api/customers/{c1['id']}/ledger", headers=h).json()
+    assert led["summary"]["closing_balance"] == "0.00"
+
+    # Test CR classification for CASH final settlement on second invoice (with 18% GST)
+    p_gst = _create_product(client, h, "Patient File", "1000.00", "18")
+    inv2 = _issue_invoice(client, h, c1["id"], p_gst["id"], "10", "1000.00", "2026-05-01")
+    assert inv2["number"] == "GST/26-27/506"  # 10000 + 18% GST = 11800.00
+    pmt3 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c1["id"],
+            "receipt_date": "2026-05-05",
+            "amount": "11800.00",
+            "payment_mode": "CASH",
+            "account_name": "Cash in Hand",
+        },
+    )
+    assert pmt3.status_code == 200, pmt3.text
+    assert pmt3.json()["voucher_type"] == "CR"
+
+    # Scenario D: Payment exceeds outstanding balance (30,000 outstanding, 40,000 paid -> 30k BR + 10k ADV)
+    inv3 = _issue_invoice(client, h, c2["id"], p["id"], "1", "30000.00", "2026-05-10")
+    pmt4 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c2["id"],
+            "receipt_date": "2026-05-12",
+            "amount": "40000.00",
+            "payment_mode": "CHEQUE",
+            "account_name": "SBI A/c",
+            "allocations": [{"invoice_id": inv3["id"], "amount": "30000.00"}],
+        },
+    )
+    assert pmt4.status_code == 200, pmt4.text
+    p4 = pmt4.json()
+    assert p4["settlement_status"] == "OVERPAYMENT_SPLIT"
+    assert p4["allocated_amount"] == "30000.00"
+    assert p4["excess_advance_amount"] == "10000.00"
+
+    led_c2 = client.get(f"/api/customers/{c2['id']}/ledger", headers=h).json()
+    assert led_c2["summary"]["closing_balance"] == "-10000.00"
+    assert led_c2["summary"]["closing_balance_display"] == "10000.00 Cr"
+    vtypes = [t["voucher_type"] for t in led_c2["transactions"]]
+    assert "BR" in vtypes and "ADV" in vtypes
+    # Running balances chronologically: +30k -> 0 -> -10k
+    assert [t["running_balance"] for t in led_c2["transactions"]] == ["30000.00", "0.00", "-10000.00"]
+
+
+def test_multiple_invoices_allocation_does_not_falsely_classify_br(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "multi@jk.com", "Multi Inv Biz")
+    c = _create_customer(client, h, "City Care")
+    p = _create_product(client, h, "Forms", "10000.00", "0")
+
+    inv_a = _issue_invoice(client, h, c["id"], p["id"], "1", "20000.00", "2026-06-01")
+    inv_b = _issue_invoice(client, h, c["id"], p["id"], "1", "30000.00", "2026-06-05")
+
+    # Pay inv_a completely (20,000), leaving inv_b (30,000) unpaid -> MUST NOT be BR/CR!
+    r = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "receipt_date": "2026-06-10",
+            "amount": "20000.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "allocations": [{"invoice_id": inv_a["id"], "amount": "20000.00"}],
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["voucher_type"] == "GST/26-27"
+    assert r.json()["settlement_status"] == "PARTIAL"
+
+    # Now pay remaining 30,000 across inv_b -> clears total outstanding -> BR!
+    r2 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "receipt_date": "2026-06-12",
+            "amount": "30000.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "allocations": [{"invoice_id": inv_b["id"], "amount": "30000.00"}],
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.json()["voucher_type"] == "BR"
+    assert r2.json()["settlement_status"] == "FULL_SETTLEMENT"
+
+
+def test_opening_balance_multi_fy_filters_exports_and_deactivation(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "fy@jk.com", "FY Biz")
+    c = _create_customer(client, h, "Old Client", area="VIJAYAWADA")
+    p = _create_product(client, h, "Files", "1000.00", "0")
+
+    # Opening balance on 2025-04-01: 15,000 Dr
+    ob = client.post(
+        f"/api/customers/{c['id']}/opening-balance",
+        headers=h,
+        json={"amount": "15000.00", "balance_type": "DR", "effective_date": "2025-04-01", "narration": "B/F FY 25-26"},
+    )
+    assert ob.status_code == 200, ob.text
+
+    # Overwriting opening balance directly is rejected; must use adjustment
+    ob_dup = client.post(
+        f"/api/customers/{c['id']}/opening-balance",
+        headers=h,
+        json={"amount": "20000.00", "balance_type": "DR", "effective_date": "2025-04-01", "narration": "Retry"},
+    )
+    assert ob_dup.status_code == 409
+
+    # FY 25-26 invoice (2025-11-10) for 10,000
+    _issue_invoice(client, h, c["id"], p["id"], "10", "1000.00", "2025-11-10")
+    # FY 26-27 invoice (2026-05-01) for 5,000
+    _issue_invoice(client, h, c["id"], p["id"], "5", "1000.00", "2026-05-01")
+
+    # Filter FY 26-27 -> opening balance MUST include 15,000 + 10,000 = 25,000!
+    led_26_27 = client.get(f"/api/customers/{c['id']}/ledger?financial_year=26-27", headers=h).json()
+    assert led_26_27["summary"]["opening_balance"] == "25000.00"
+    assert led_26_27["summary"]["total_debit"] == "5000.00"
+    assert led_26_27["summary"]["closing_balance"] == "30000.00"
+
+    # Custom date range pagination test
+    all_led = client.get(f"/api/customers/{c['id']}/ledger?page=2&page_size=2", headers=h).json()
+    assert all_led["pagination"]["total_items"] == 3
+    assert len(all_led["transactions"]) == 1
+    assert all_led["transactions"][0]["running_balance"] == "30000.00"
+
+    # Deactivate customer -> historical ledger & PDF/CSV exports still work!
+    deact = client.post(f"/api/customers/{c['id']}/deactivate", headers=h)
+    assert deact.status_code == 200
+    assert deact.json()["active"] is False
+
+    # Cannot create new invoice for deactivated customer
+    blocked = client.post(
+        "/api/invoices",
+        headers=h,
+        json={"customer_id": c["id"], "items": [{"product_id": p["id"], "quantity": 1}]},
+    )
+    assert blocked.status_code == 404
+
+    pdf_resp = client.get(f"/api/customers/{c['id']}/statement/pdf?financial_year=26-27", headers=h)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content.startswith(b"%PDF")
+
+    csv_resp = client.get(f"/api/customers/{c['id']}/statement/csv?financial_year=26-27", headers=h)
+    assert csv_resp.status_code == 200
+    assert "Opening Balance" in csv_resp.text and "30000.00 Dr" in csv_resp.text
+
+
+def test_duplicate_prevention_reversal_cancellation_and_isolation(test_ctx):
+    client, _ = test_ctx
+    h1 = _setup_business(client, "biz1@jk.com", "Biz One")
+    h2 = _setup_business(client, "biz2@jk.com", "Biz Two")
+
+    c1 = _create_customer(client, h1, "Customer One")
+    p1 = _create_product(client, h1, "Item 1", "1000.00", "18")
+    inv = _issue_invoice(client, h1, c1["id"], p1["id"], "1", "1000.00", "2026-08-01")  # 1180.00
+
+    # Business isolation: h2 cannot see c1's ledger or invoices
+    assert client.get(f"/api/customers/{c1['id']}/ledger", headers=h2).status_code == 404
+    assert client.get(f"/api/invoices/{inv['id']}", headers=h2).status_code == 404
+
+    # Duplicate payment prevention via idempotency_key
+    payload = {
+        "customer_id": c1["id"],
+        "receipt_date": "2026-08-05",
+        "amount": "500.00",
+        "payment_mode": "BANK_TRANSFER",
+        "account_name": "SBI",
+        "idempotency_key": "unique-key-123",
+    }
+    r1 = client.post("/api/payments", headers=h1, json=payload)
+    r2 = client.post("/api/payments", headers=h1, json=payload)
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json()["id"] == r2.json()["id"]
+
+    # Cannot cancel invoice with active payment allocation
+    cant_cancel = client.post(f"/api/invoices/{inv['id']}/cancel", headers=h1, json={"reason": "Wrong bill"})
+    assert cant_cancel.status_code == 409
+
+    # Reverse payment -> restores balance to 1180.00 -> then invoice can be cancelled -> balance becomes 0.00
+    rev = client.post(f"/api/payments/{r1.json()['id']}/reverse", headers=h1, json={"reason": "Bounced"})
+    assert rev.status_code == 200
+    assert rev.json()["status"] == "REVERSED"
+    assert client.get(f"/api/customers/{c1['id']}/ledger", headers=h1).json()["summary"]["closing_balance"] == "1180.00"
+
+    canc = client.post(f"/api/invoices/{inv['id']}/cancel", headers=h1, json={"reason": "Wrong bill"})
+    assert canc.status_code == 200
+    assert canc.json()["status"] == "cancelled"
+    assert client.get(f"/api/customers/{c1['id']}/ledger", headers=h1).json()["summary"]["closing_balance"] == "0.00"
+
+
+def test_concurrent_payments_consistency(tmp_path):
+    db_file = tmp_path / "conc.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    try:
+        h = _setup_business(client, "conc@jk.com", "Conc Biz")
+        c = _create_customer(client, h, "Conc Customer")
+        p = _create_product(client, h, "Bulk", "1000.00", "0")
+        _issue_invoice(client, h, c["id"], p["id"], "5", "1000.00", "2026-09-01")  # 5000.00
+
+        def post_pay(i: int):
+            with TestClient(app) as local_client:
+                return local_client.post(
+                    "/api/payments",
+                    headers=h,
+                    json={
+                        "customer_id": c["id"],
+                        "receipt_date": "2026-09-02",
+                        "amount": "1000.00",
+                        "payment_mode": "BANK_TRANSFER",
+                        "account_name": "SBI",
+                        "idempotency_key": f"conc-{i}",
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(post_pay, range(5)))
+        assert all(r.status_code == 200 for r in results), [r.text for r in results]
+
+        led = client.get(f"/api/customers/{c['id']}/ledger", headers=h).json()
+        assert led["summary"]["total_debit"] == "5000.00"
+        assert led["summary"]["total_credit"] == "5000.00"
+        assert led["summary"]["closing_balance"] == "0.00"
+        vtypes = [t["voucher_type"] for t in led["transactions"]]
+        # Exactly the final payment clears the 5000 balance to 0 -> exactly one BR!
+        assert vtypes.count("BR") == 1
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_template_pdf_populates_tax_structure(test_ctx):
+    client, SessionLocal = test_ctx
+    h = _setup_business(client, "pdf@jk.com", "JK Enterprises")
+    c = _create_customer(client, h, "Ladia Diamonds Pvt Ltd", area="")
+    areas_resp = client.get("/api/customers/areas", headers=h)
+    assert areas_resp.status_code == 200
+    assert "MG Road" in areas_resp.json()
+    p = _create_product(client, h, "qwert", "0.63", "18")
+    inv = _issue_invoice(client, h, c["id"], p["id"], "1", "0.63", "2026-12-14")
+
+    template_candidates = list(Path("uploads").rglob("*.pdf"))
+    if template_candidates:
+        with SessionLocal() as db:
+            inv_obj = db.get(Invoice, inv["id"])
+            biz_obj = db.get(Business, inv_obj.business_id)
+            _ = inv_obj.items
+            _ = biz_obj.settings
+            pdf_bytes = render_invoice(inv_obj, biz_obj, str(template_candidates[0]))
+            text = PdfReader(BytesIO(pdf_bytes)).pages[0].extract_text()
+            assert "GST @ 18.00%" in text
+            assert "0.75" in text
+
+
+def test_invoice_custom_vs_product_description(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "desc@jk.com", "Desc Biz")
+    c = _create_customer(client, h, "Desc Customer")
+    p = _create_product(client, h, "Default Product", "100.00", "18")
+
+    # Custom description overrides product's default description
+    d1 = client.post(
+        "/api/invoices",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "items": [{"product_id": p["id"], "description": "Printed Patient Files", "use_product_description": False, "quantity": 1}],
+        },
+    )
+    assert d1.status_code == 200
+    detail1 = client.get(f"/api/invoices/{d1.json()['id']}", headers=h).json()
+    assert detail1["items"][0]["description"] == "Printed Patient Files"
+
+    # Empty custom description with use_product_description=False is rejected instead of falling back
+    d_bad = client.post(
+        "/api/invoices",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "items": [{"product_id": p["id"], "description": "", "use_product_description": False, "quantity": 1}],
+        },
+    )
+    assert d_bad.status_code == 422
+
+    # Explicitly choosing existing product description uses product's description
+    d2 = client.post(
+        "/api/invoices",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "items": [{"product_id": p["id"], "description": "", "use_product_description": True, "quantity": 1}],
+        },
+    )
+    assert d2.status_code == 200
+    detail2 = client.get(f"/api/invoices/{d2.json()['id']}", headers=h).json()
+    assert detail2["items"][0]["description"] == "Default Product"
+
+
+def test_delete_customer_only_when_no_financial_history(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "del@jk.com", "Del Biz")
+    c_clean = _create_customer(client, h, "Clean Customer")
+    c_used = _create_customer(client, h, "Used Customer")
+    p = _create_product(client, h, "Item", "100.00", "18")
+    _issue_invoice(client, h, c_used["id"], p["id"], "1", "100.00", "2026-10-01")
+
+    # Clean customer can be deleted
+    del_ok = client.delete(f"/api/customers/{c_clean['id']}", headers=h)
+    assert del_ok.status_code == 200
+    assert del_ok.json()["deleted"] is True
+
+    # Customer with financial history cannot be deleted (409)
+    del_blocked = client.delete(f"/api/customers/{c_used['id']}", headers=h)
+    assert del_blocked.status_code == 409
+
+
+def test_ledger_shows_all_invoice_items_in_separate_rows(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "items@jk.com", "Items Biz")
+    c = _create_customer(client, h, "Hospital")
+    p1 = _create_product(client, h, "Book A", "100.00", "0")
+    p2 = _create_product(client, h, "Book B", "200.00", "0")
+
+    d = client.post(
+        "/api/invoices",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "issue_date": "2026-10-05",
+            "items": [
+                {"product_id": p1["id"], "description": "OPD Books Neurology", "quantity": 2, "rate": "100.00"},
+                {"product_id": p2["id"], "description": "OPD Books Cardiology", "quantity": 3, "rate": "200.00"},
+            ],
+        },
+    )
+    assert d.status_code == 200
+    inv = client.post(f"/api/invoices/{d.json()['id']}/issue", headers=h).json()
+
+    led = client.get(f"/api/customers/{c['id']}/ledger", headers=h).json()
+    assert len(led["transactions"]) == 1
+    row = led["transactions"][0]
+    assert row["particulars"] == "OPD Books Neurology"
+    assert row["debit_amount"] == "800.00"
+    assert len(row["extra_items"]) == 1
+    assert row["extra_items"][0]["description"] == "OPD Books Cardiology"
+
+    csv_text = client.get(f"/api/customers/{c['id']}/statement/csv", headers=h).text
+    assert "OPD Books Neurology" in csv_text
+    assert "OPD Books Cardiology" in csv_text
+    assert inv["voucher_number"] in csv_text
+
+
+def test_update_payment_edits_ledger_directly_without_reversal(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "editpay@jk.com", "EditPay Biz")
+    c = _create_customer(client, h, "Edit Customer")
+    p = _create_product(client, h, "Books", "50000.00", "0")
+    inv = _issue_invoice(client, h, c["id"], p["id"], "1", "50000.00", "2026-11-01")
+
+    # Record initial partial payment 20,000
+    r = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c["id"],
+            "receipt_date": "2026-11-05",
+            "amount": "20000.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "narration": "Initial partial",
+        },
+    )
+    assert r.status_code == 200
+    pmt_id = r.json()["id"]
+
+    # Edit credit amount to 35,000 -> ledger updates in place (still 2 rows, no REVERSAL row)
+    u1 = client.put(
+        f"/api/payments/{pmt_id}",
+        headers=h,
+        json={
+            "receipt_date": "2026-11-06",
+            "amount": "35000.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "narration": "Updated partial",
+        },
+    )
+    assert u1.status_code == 200, u1.text
+    assert u1.json()["settlement_status"] == "PARTIAL"
+    assert u1.json()["voucher_type"] == "GST/26-27"
+
+    led1 = client.get(f"/api/customers/{c['id']}/ledger", headers=h).json()
+    assert len(led1["transactions"]) == 2
+    assert all(t["entry_type"] != "REVERSAL" for t in led1["transactions"])
+    assert led1["transactions"][1]["credit_amount"] == "35000.00"
+    assert led1["transactions"][1]["transaction_date"] == "2026-11-06"
+    assert led1["summary"]["closing_balance"] == "15000.00"
+
+    # Edit credit amount to 50,000 via CASH -> updates in place to CR full settlement, balance 0.00
+    u2 = client.put(
+        f"/api/payments/{pmt_id}",
+        headers=h,
+        json={
+            "receipt_date": "2026-11-07",
+            "amount": "50000.00",
+            "payment_mode": "CASH",
+            "account_name": "Cash in Hand",
+            "narration": "Settled in full",
+        },
+    )
+    assert u2.status_code == 200, u2.text
+    assert u2.json()["voucher_type"] == "CR"
+    assert u2.json()["settlement_status"] == "FULL_SETTLEMENT"
+
+    led2 = client.get(f"/api/customers/{c['id']}/ledger", headers=h).json()
+    assert len(led2["transactions"]) == 2
+    assert led2["transactions"][1]["voucher_type"] == "CR"
+    assert led2["transactions"][1]["credit_amount"] == "50000.00"
+    assert led2["summary"]["closing_balance"] == "0.00"
+
+    # Reversing payment makes it non-editable (409)
+    rev = client.post(f"/api/payments/{pmt_id}/reverse", headers=h, json={"reason": "Cheque bounced"})
+    assert rev.status_code == 200
+    u_blocked = client.put(
+        f"/api/payments/{pmt_id}",
+        headers=h,
+        json={
+            "receipt_date": "2026-11-08",
+            "amount": "10000.00",
+            "payment_mode": "CASH",
+            "account_name": "Cash",
+        },
+    )
+    assert u_blocked.status_code == 409
+
+
+def test_dashboard_calculations_reconciliation_and_isolation(test_ctx):
+    client, _ = test_ctx
+    h1 = _setup_business(client, "dash1@jk.com", "Dash Biz 1")
+    h2 = _setup_business(client, "dash2@jk.com", "Dash Biz 2")
+
+    c_high = _create_customer(client, h1, "High Buyer", area="VIJAYAWADA")
+    c_low = _create_customer(client, h1, "Settled Buyer", area="GUNTUR")
+    p = _create_product(client, h1, "Medical File", "1000.00", "0")
+
+    inv1 = _issue_invoice(client, h1, c_high["id"], p["id"], "5", "1000.00", "2026-12-01")  # 5000
+    inv2 = _issue_invoice(client, h1, c_low["id"], p["id"], "2", "1000.00", "2026-12-02")  # 2000
+
+    # Settle inv2 completely via Cash (CR) with no reference; partial pay inv1 1500
+    client.post(
+        "/api/payments",
+        headers=h1,
+        json={
+            "customer_id": c_low["id"],
+            "receipt_date": "2026-12-03",
+            "amount": "2000.00",
+            "payment_mode": "CASH",
+            "account_name": "Cash",
+            "allocations": [{"invoice_id": inv2["id"], "amount": "2000.00"}],
+        },
+    )
+    client.post(
+        "/api/payments",
+        headers=h1,
+        json={
+            "customer_id": c_high["id"],
+            "receipt_date": "2026-12-04",
+            "amount": "1500.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "allocations": [{"invoice_id": inv1["id"], "amount": "1500.00"}],
+        },
+    )
+
+    dash = client.get("/api/dashboard?period=fy&financial_year=26-27&chart_range=fy", headers=h1)
+    assert dash.status_code == 200, dash.text
+    d = dash.json()
+
+    assert d["overview"]["total_invoiced"] == "7000.00"
+    assert d["overview"]["payments_received"] == "3500.00"
+    assert d["overview"]["current_outstanding"] == "3500.00"
+    assert d["overview"]["total_invoices_generated"] == 2
+    assert d["overview"]["fully_settled_invoices"] == 1
+    assert d["overview"]["pending_invoices"] == 1
+
+    # Outstanding accounts sorted by highest outstanding balance first
+    assert d["outstanding_accounts"][0]["customer_id"] == c_high["id"]
+    assert d["outstanding_accounts"][0]["outstanding_balance"] == "3500.00"
+
+    # Reconcile dashboard outstanding with Customer Ledger
+    led_high = client.get(f"/api/customers/{c_high['id']}/ledger", headers=h1).json()
+    assert led_high["summary"]["closing_balance"] == d["outstanding_accounts"][0]["outstanding_balance"]
+
+    # Monthly analytics has Dec 26 data matching 7000 invoiced / 3500 collected / 3500 trend
+    dec = [pt for pt in d["analytics"] if pt["month"] == "2026-12"][0]
+    assert dec["invoiced"] == 7000.0
+    assert dec["collected"] == 3500.0
+    assert dec["outstanding_trend"] == 3500.0
+
+    # Real alerts: unpaid inv1 and bank payment missing UTR reference
+    alert_kinds = {a["kind"] for a in d["alerts"]}
+    assert "OUTSTANDING_INVOICE" in alert_kinds or "OVERDUE_INVOICE" in alert_kinds
+    assert "PAYMENT_VERIFICATION" in alert_kinds
+
+    # Honest system info
+    assert d["system"]["database_connected"] is True
+    assert d["system"]["backup_configured"] is False
+
+    # Custom date range filter
+    custom_d = client.get("/api/dashboard?period=custom&from_date=2026-12-02&to_date=2026-12-03", headers=h1).json()
+    assert custom_d["overview"]["total_invoiced"] == "2000.00"
+    assert custom_d["overview"]["payments_received"] == "2000.00"
+
+    # Business 2 isolation: sees zero of Business 1's metrics
+    dash2 = client.get("/api/dashboard?period=fy&financial_year=26-27", headers=h2).json()
+    assert dash2["overview"]["total_invoiced"] == "0.00"
+    assert dash2["overview"]["current_outstanding"] == "0.00"
+    assert dash2["outstanding_accounts"] == []

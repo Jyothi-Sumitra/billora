@@ -1,0 +1,200 @@
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+from fastapi import HTTPException
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from app.models import (
+    AdjustmentType,
+    Business,
+    Customer,
+    CustomerTransaction,
+    Invoice,
+    InvoiceItem,
+    InvoiceStatus,
+    PaymentAllocation,
+    PaymentReceipt,
+    PaymentStatus,
+    Product,
+    TransactionEntryType,
+    User,
+)
+from app.schemas import InvoiceIn
+from app.services.gst import amount_in_words, calculate_line, money
+from app.services.ledger import record_adjustment
+from app.services.vouchers import allocate_invoice_voucher
+
+
+def _snapshot(obj, fields):
+    return json.dumps({f: str(getattr(obj, f)) if getattr(obj, f) is not None else None for f in fields})
+
+
+def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | None = None) -> Invoice:
+    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id, active=True).first()
+    if not customer:
+        raise HTTPException(404, "Customer not found or inactive")
+    invoice = Invoice(
+        business_id=business.id,
+        customer_id=customer.id,
+        issue_date=data.issue_date or datetime.now().date(),
+        status=InvoiceStatus.DRAFT,
+        customer_snapshot=_snapshot(customer, ["company_name", "billing_address", "gstin", "state", "state_code", "phone", "email"]),
+        business_snapshot=_snapshot(business, ["name", "gstin", "address", "state", "state_code", "phone", "email"]),
+        place_of_supply=data.place_of_supply or customer.state,
+        dc_number=data.dc_number,
+        dc_date=data.dc_date,
+        lr_number=data.lr_number,
+        transport=data.transport,
+        vehicle_number=data.vehicle_number,
+        delivery_place=data.delivery_place,
+        taxable_total=Decimal("0"),
+        cgst_total=Decimal("0"),
+        sgst_total=Decimal("0"),
+        igst_total=Decimal("0"),
+        grand_total=Decimal("0"),
+        created_by=user.id if user else None,
+    )
+    db.add(invoice)
+    db.flush()
+    intra = business.state_code == customer.state_code
+    for pos, row in enumerate(data.items, 1):
+        product = db.query(Product).filter_by(id=row.product_id, business_id=business.id, active=True).first() if row.product_id else None
+        custom_desc = (row.description or "").strip()
+        if custom_desc:
+            desc = custom_desc
+        elif product and (row.use_product_description or row.description is None):
+            desc = product.description or product.name
+        else:
+            raise HTTPException(422, "Please enter a custom description or select existing product description")
+        rate = row.rate if row.rate is not None else (product.default_rate if product else Decimal("0"))
+        gst = row.gst_rate if row.gst_rate is not None else (product.gst_rate if product else Decimal("0"))
+        hsn = row.hsn_code or (product.hsn_code if product else None)
+        unit = row.unit or (product.unit if product else "Nos")
+        tax = calculate_line(row.quantity, rate, gst, intra)
+        item = InvoiceItem(
+            invoice_id=invoice.id,
+            position=pos,
+            product_snapshot=_snapshot(product, ["name", "description", "hsn_code", "unit"]) if product else json.dumps({"name": desc}),
+            description=desc,
+            hsn_code=hsn,
+            unit=unit,
+            quantity=row.quantity,
+            rate=rate,
+            gst_rate=gst,
+            taxable_value=tax.taxable,
+            cgst_amount=tax.cgst,
+            sgst_amount=tax.sgst,
+            igst_amount=tax.igst,
+        )
+        db.add(item)
+        invoice.taxable_total += tax.taxable
+        invoice.cgst_total += tax.cgst
+        invoice.sgst_total += tax.sgst
+        invoice.igst_total += tax.igst
+    invoice.grand_total = money(invoice.taxable_total + invoice.cgst_total + invoice.sgst_total + invoice.igst_total)
+    invoice.amount_words = amount_in_words(invoice.grand_total)
+    db.commit()
+    db.refresh(invoice)
+    return invoice
+
+
+def _invoice_narration(invoice: Invoice) -> str:
+    if invoice.items:
+        first_desc = invoice.items[0].description.strip()
+        if len(invoice.items) > 1:
+            return f"{first_desc} (+{len(invoice.items) - 1} more) - {invoice.number}"
+        return f"{first_desc} ({invoice.number})"
+    return f"Sales Invoice {invoice.number}"
+
+
+def issue(db: Session, business: Business, invoice_id: int, user: User | None = None) -> Invoice:
+    invoice = db.query(Invoice).filter_by(id=invoice_id, business_id=business.id).with_for_update().first()
+    if not invoice:
+        raise HTTPException(404, "Invoice not found")
+    if invoice.status == InvoiceStatus.ISSUED:
+        return invoice
+    if invoice.status != InvoiceStatus.DRAFT:
+        raise HTTPException(409, "Only drafts can be issued")
+    if not invoice.customer_id:
+        raise HTTPException(422, "Invoice must belong to a customer")
+
+    full_number, fy, voucher_type, voucher_number = allocate_invoice_voucher(db, business, invoice.issue_date)
+    invoice.number = full_number
+    invoice.financial_year = fy
+    invoice.voucher_type = voucher_type
+    invoice.voucher_number = voucher_number
+    invoice.status = InvoiceStatus.ISSUED
+    invoice.issued_at = datetime.now(timezone.utc)
+
+    # Automatically create DEBIT transaction in customer's account
+    txn = CustomerTransaction(
+        business_id=business.id,
+        customer_id=invoice.customer_id,
+        transaction_date=invoice.issue_date,
+        financial_year=fy,
+        entry_type=TransactionEntryType.INVOICE,
+        voucher_type=voucher_type,
+        voucher_number=voucher_number,
+        debit_amount=money(invoice.grand_total),
+        credit_amount=Decimal("0.00"),
+        narration=_invoice_narration(invoice),
+        source_type="INVOICE",
+        source_id=invoice.id,
+        invoice_id=invoice.id,
+        created_by=user.id if user else invoice.created_by,
+    )
+    db.add(txn)
+    db.commit()
+    db.refresh(invoice)
+    return invoice
+
+
+def cancel_invoice(db: Session, business: Business, invoice_id: int, reason: str, user: User | None = None) -> Invoice:
+    invoice = db.query(Invoice).filter_by(id=invoice_id, business_id=business.id).with_for_update().first()
+    if not invoice:
+        raise HTTPException(404, "Invoice not found")
+    if invoice.status == InvoiceStatus.CANCELLED:
+        return invoice
+    if invoice.status != InvoiceStatus.ISSUED:
+        raise HTTPException(409, "Only issued invoices can be cancelled via reversal")
+    if not reason.strip():
+        raise HTTPException(422, "Cancellation reason is required")
+
+    allocated = (
+        db.query(func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))
+        .join(PaymentReceipt, PaymentAllocation.payment_receipt_id == PaymentReceipt.id)
+        .filter(
+            PaymentAllocation.invoice_id == invoice.id,
+            PaymentReceipt.status == PaymentStatus.RECORDED,
+        )
+        .scalar()
+        or Decimal("0.00")
+    )
+    if Decimal(str(allocated)) > Decimal("0.00"):
+        raise HTTPException(409, "Cannot cancel invoice with active payment allocations. Reverse linked payments first.")
+
+    invoice.status = InvoiceStatus.CANCELLED
+    invoice.cancelled_at = datetime.now(timezone.utc)
+    invoice.cancellation_reason = reason.strip()
+
+    record_adjustment(
+        db=db,
+        business=business,
+        customer_id=invoice.customer_id,
+        adjustment_date=datetime.now(timezone.utc).date(),
+        adjustment_type=AdjustmentType.INVOICE_CANCELLATION,
+        debit_amount=Decimal("0.00"),
+        credit_amount=money(invoice.grand_total),
+        reason=f"Cancellation of {invoice.number}: {reason.strip()}",
+        user=user,
+        reference_type="INVOICE",
+        reference_id=invoice.id,
+        voucher_type_override=invoice.voucher_type or "REV",
+        voucher_number_override=f"{invoice.voucher_number or invoice.id}/REV",
+        entry_type=TransactionEntryType.REVERSAL,
+        invoice_id=invoice.id,
+        autocommit=False,
+    )
+    db.commit()
+    db.refresh(invoice)
+    return invoice
