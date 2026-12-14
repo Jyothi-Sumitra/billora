@@ -95,16 +95,25 @@ def _overlay(
     c.save(); return out.getvalue()
 
 
-def _render_template(invoice: Invoice, business: Business, template_path: str) -> bytes:
-    source=Path(template_path)
-    if not source.is_file(): raise FileNotFoundError("The selected invoice template is no longer available")
-    reader=PdfReader(str(source))
-    if not reader.pages: raise ValueError("The selected invoice template has no pages")
-    base=reader.pages[0]
+def _render_template(invoice: Invoice, business: Business, template_path: str | None = None, template_bytes: bytes | None = None) -> bytes:
+    if template_bytes:
+        reader = PdfReader(BytesIO(template_bytes))
+    else:
+        source = Path(template_path or "")
+        if not source.is_file():
+            raise FileNotFoundError("The selected invoice template is no longer available")
+        reader = PdfReader(str(source))
+    if not reader.pages:
+        raise ValueError("The selected invoice template has no pages")
+    base = reader.pages[0]
     new_summary_layout = "Goods Value:" in (base.extract_text() or "")
-    overlay=PdfReader(BytesIO(_overlay(invoice,business,float(base.mediabox.width),float(base.mediabox.height),new_summary_layout=new_summary_layout))).pages[0]
-    writer=PdfWriter(); writer.add_page(base); writer.pages[0].merge_page(overlay)
-    output=BytesIO(); writer.write(output); return output.getvalue()
+    overlay = PdfReader(BytesIO(_overlay(invoice, business, float(base.mediabox.width), float(base.mediabox.height), new_summary_layout=new_summary_layout))).pages[0]
+    writer = PdfWriter()
+    writer.add_page(base)
+    writer.pages[0].merge_page(overlay)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
 
 
 def _render_default(invoice: Invoice, business: Business) -> bytes:
@@ -118,5 +127,12 @@ def _render_default(invoice: Invoice, business: Business) -> bytes:
     story += [Spacer(1,3*mm),table,Spacer(1,3*mm),p(f"Goods value: Rs. {invoice.taxable_total:,.2f}<br/>CGST: Rs. {invoice.cgst_total:,.2f} | SGST: Rs. {invoice.sgst_total:,.2f} | IGST: Rs. {invoice.igst_total:,.2f}<br/><b>Total: Rs. {invoice.grand_total:,.2f}</b><br/>{invoice.amount_words}"),Spacer(1,3*mm),tax_table]; doc.build(story); return buf.getvalue()
 
 
-def render_invoice(invoice: Invoice, business: Business, template_path: str | None = None) -> bytes:
-    return _render_template(invoice,business,template_path) if template_path else _render_default(invoice,business)
+def render_invoice(
+    invoice: Invoice,
+    business: Business,
+    template_path: str | None = None,
+    template_bytes: bytes | None = None,
+) -> bytes:
+    if template_bytes or template_path:
+        return _render_template(invoice, business, template_path=template_path, template_bytes=template_bytes)
+    return _render_default(invoice, business)

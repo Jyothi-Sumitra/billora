@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_business, current_user
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import Base, engine, get_db
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models import (
     Business,
@@ -75,7 +76,16 @@ from app.services.payments import (
 )
 from app.services.vouchers import configure_voucher_series
 
-app = FastAPI(title="Billora API", version="0.2.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception:
+        pass
+    yield
+
+
+app = FastAPI(title="Billora API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().origins,
@@ -86,6 +96,7 @@ app.add_middleware(
 
 
 @app.get("/health")
+@app.get("/api/health")
 def health():
     return {"status": "ok"}
 
@@ -249,16 +260,29 @@ async def upload_template(file: UploadFile = File(...), b: Business = Depends(cu
     content = await file.read()
     if not content.startswith(b"%PDF") or len(content) > 15 * 1024 * 1024:
         raise HTTPException(422, "Template must be a valid PDF smaller than 15 MB")
-    directory = Path("uploads") / f"business-{b.id}"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{uuid4()}.pdf"
-    path.write_bytes(content)
+    storage_ref = f"db://business-{b.id}/{uuid4()}.pdf"
+    try:
+        directory = Path("uploads") / f"business-{b.id}"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{uuid4()}.pdf"
+        path.write_bytes(content)
+        storage_ref = str(path)
+    except OSError:
+        pass
     existing = db.get(InvoiceTemplate, b.id)
     if existing:
         existing.original_filename = file.filename or "invoice-template.pdf"
-        existing.storage_path = str(path)
+        existing.storage_path = storage_ref
+        existing.template_bytes = content
     else:
-        db.add(InvoiceTemplate(business_id=b.id, original_filename=file.filename or "invoice-template.pdf", storage_path=str(path)))
+        db.add(
+            InvoiceTemplate(
+                business_id=b.id,
+                original_filename=file.filename or "invoice-template.pdf",
+                storage_path=storage_ref,
+                template_bytes=content,
+            )
+        )
     db.commit()
     return {"uploaded": True, "filename": file.filename, "mode": "custom"}
 
@@ -684,7 +708,12 @@ def invoice_pdf(invoice_id: int, b: Business = Depends(current_business), db: Se
         raise HTTPException(404, "Invoice not found")
     template = db.get(InvoiceTemplate, b.id)
     try:
-        pdf = render_invoice(i, b, template.storage_path if template else None)
+        pdf = render_invoice(
+            i,
+            b,
+            template.storage_path if template else None,
+            template_bytes=template.template_bytes if template else None,
+        )
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(422, str(exc))
     filename = f"{i.number or 'draft'}.pdf".replace("/", "-")
