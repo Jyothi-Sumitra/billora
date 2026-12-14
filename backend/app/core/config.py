@@ -20,7 +20,9 @@ class Settings(BaseSettings):
 
     def model_post_init(self, __context) -> None:
         raw = (
-            self.database_url
+            (os.getenv("DATABASE_URL_POOLED") if os.getenv("VERCEL") else None)
+            or self.database_url
+            or os.getenv("DATABASE_URL_POOLED")
             or os.getenv("POSTGRES_URL")
             or os.getenv("POSTGRES_PRISMA_URL")
             or os.getenv("POSTGRES_URL_NON_POOLING")
