@@ -213,11 +213,11 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
                   <small>{business?.user?.email || ''}</small>
                   {business?.user?.role && <small>Role: {business.user.role}</small>}
                 </div>
-                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/users'); }}>
-                  <ShieldCheck size={14} /> Users &amp; Security
+                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings/security'); }}>
+                  <ShieldCheck size={14} /> Security &amp; Reset Link
                 </button>
                 <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings'); }}>
-                  <Settings size={14} /> Voucher & Business Settings
+                  <Settings size={14} /> Settings &amp; Configuration
                 </button>
                 <button type="button" onClick={() => { setShowProfileMenu(false); nav('/template'); }}>
                   <FileText size={14} /> Invoice Template

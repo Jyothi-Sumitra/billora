@@ -78,6 +78,10 @@ class User(Base):
     business_id: Mapped[int | None] = mapped_column(ForeignKey("businesses.id"), index=True, nullable=True)
     role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.OWNER)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    auth_provider: Mapped[str] = mapped_column(String(30), default="email")
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=True)
+    google_sub: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     token_version: Mapped[int] = mapped_column(Integer, default=1)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
@@ -110,6 +114,8 @@ class Business(Base):
     logo_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
     signature_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     signature_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     owner = relationship("User", back_populates="business", foreign_keys=[owner_id])
     settings = relationship("BusinessSettings", back_populates="business", uselist=False, cascade="all, delete-orphan")
@@ -471,4 +477,21 @@ class LoginEvent(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class BusinessBackup(Base):
+    __tablename__ = "business_backups"
+    __table_args__ = (
+        Index("ix_business_backups_biz_created", "business_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    label: Mapped[str] = mapped_column(String(120), default="Manual Snapshot")
+    checksum_sha256: Mapped[str] = mapped_column(String(64))
+    encrypted: Mapped[bool] = mapped_column(Boolean, default=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    record_counts: Mapped[str] = mapped_column(Text)
+    snapshot_bytes: Mapped[bytes] = mapped_column(LargeBinary)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

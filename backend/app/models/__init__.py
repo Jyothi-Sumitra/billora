@@ -3,6 +3,7 @@ from .models import (
     AuditLog,
     BalanceType,
     Business,
+    BusinessBackup,
     BusinessSettings,
     Customer,
     CustomerTransaction,
@@ -24,4 +25,12 @@ from .models import (
     UserRole,
     VoucherSeries,
     VoucherSeriesKind,
+)
+from .platform_models import (
+    EmailOtp,
+    FeedbackEntry,
+    LoginSecurityState,
+    PasswordResetToken,
+    PlatformRegisteredBusiness,
+    PlatformRegisteredUser,
 )

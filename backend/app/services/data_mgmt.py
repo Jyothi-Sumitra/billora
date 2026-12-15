@@ -14,16 +14,19 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.models import (
     Business,
+    BusinessBackup,
     BusinessSettings,
     Customer,
     CustomerTransaction,
     FinancialAdjustment,
     Invoice,
     InvoiceItem,
+    InvoiceStatus,
     OpeningBalance,
     PaymentAllocation,
     PaymentReceipt,
     Product,
+    TransactionEntryType,
     VoucherSeries,
     VoucherSeriesKind,
 )
@@ -49,6 +52,9 @@ def export_business_backup(
     db: Session,
     business: Business,
     passphrase: str | None = None,
+    label: str = "Manual Backup",
+    user_id: int | None = None,
+    persist_record: bool = True,
 ) -> tuple[str, bytes, bool, str]:
     s = business.settings
     payload = {
@@ -261,11 +267,123 @@ def export_business_backup(
         filename = f"solution-ultimate-backup-{ts_slug}.json"
         encrypted = False
 
+    if persist_record:
+        counts = {
+            "invoices": len(payload["invoices"]),
+            "customers": len(payload["customers"]),
+            "products": len(payload["products"]),
+            "payments": len(payload["payments"]),
+            "ledger_entries": len(payload["ledger_entries"]),
+        }
+        db.add(
+            BusinessBackup(
+                business_id=business.id,
+                label=label,
+                checksum_sha256=checksum,
+                encrypted=encrypted,
+                size_bytes=len(out_bytes),
+                record_counts=json.dumps(counts),
+                snapshot_bytes=out_bytes,
+                created_by=user_id,
+            )
+        )
+        # Keep the newest 20 snapshots stored per business so storage stays bounded while invoices remain forever
+        old_rows = (
+            db.query(BusinessBackup.id)
+            .filter_by(business_id=business.id)
+            .order_by(BusinessBackup.id.desc())
+            .offset(20)
+            .all()
+        )
+        if old_rows:
+            db.query(BusinessBackup).filter(BusinessBackup.id.in_([r[0] for r in old_rows])).delete()
+
     if s:
         s.last_backup_at = datetime.now(timezone.utc)
-        db.commit()
+    db.commit()
 
     return filename, out_bytes, encrypted, checksum
+
+
+def list_business_backups(db: Session, business_id: int) -> list[dict]:
+    rows = (
+        db.query(BusinessBackup)
+        .filter_by(business_id=business_id)
+        .order_by(BusinessBackup.id.desc())
+        .limit(20)
+        .all()
+    )
+    out = []
+    for r in rows:
+        try:
+            counts = json.loads(r.record_counts)
+        except Exception:
+            counts = {}
+        out.append(
+            {
+                "id": r.id,
+                "label": r.label,
+                "checksum_sha256": r.checksum_sha256,
+                "encrypted": r.encrypted,
+                "size_bytes": r.size_bytes,
+                "record_counts": counts,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
+    return out
+
+
+def verify_invoice_and_data_integrity(db: Session, business_id: int) -> dict:
+    invs = db.query(Invoice).filter_by(business_id=business_id).all()
+    issued_invs = [x for x in invs if x.status == InvoiceStatus.ISSUED]
+    missing_snapshots = 0
+    missing_items = 0
+    missing_ledger = 0
+    issues: list[str] = []
+
+    txn_rows = (
+        db.query(CustomerTransaction)
+        .filter_by(business_id=business_id, entry_type=TransactionEntryType.INVOICE)
+        .all()
+    )
+    txn_by_inv = {t.invoice_id: t for t in txn_rows if t.invoice_id}
+
+    for inv in issued_invs:
+        if not inv.business_snapshot or not inv.customer_snapshot:
+            missing_snapshots += 1
+            issues.append(f"Invoice {inv.number or inv.id} is missing snapshot JSON.")
+        if not inv.items:
+            missing_items += 1
+            issues.append(f"Invoice {inv.number or inv.id} has no line items.")
+        t = txn_by_inv.get(inv.id)
+        if not t or money(t.debit_amount) != money(inv.grand_total):
+            missing_ledger += 1
+            issues.append(f"Invoice {inv.number or inv.id} debit does not match customer ledger.")
+
+    backups = db.query(BusinessBackup).filter_by(business_id=business_id).order_by(BusinessBackup.id.desc()).limit(10).all()
+    corrupted_backups = 0
+    for bkp in backups:
+        try:
+            env = json.loads(bkp.snapshot_bytes.decode("utf-8"))
+            if env.get("checksum_sha256") != bkp.checksum_sha256:
+                corrupted_backups += 1
+                issues.append(f"Backup #{bkp.id} checksum mismatch.")
+        except Exception:
+            corrupted_backups += 1
+            issues.append(f"Backup #{bkp.id} payload unreadable.")
+
+    healthy = len(issues) == 0
+    return {
+        "healthy": healthy,
+        "total_invoices": len(invs),
+        "issued_invoices": len(issued_invs),
+        "verified_snapshots": len(issued_invs) - missing_snapshots,
+        "verified_ledger_links": len(issued_invs) - missing_ledger,
+        "stored_backups": len(backups),
+        "corrupted_backups": corrupted_backups,
+        "issues": issues[:20],
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def restore_business_backup(
@@ -304,6 +422,9 @@ def restore_business_backup(
 
     restored = {"customers": 0, "products": 0, "voucher_series": 0, "settings_updated": False}
     skipped = {"customers": 0, "products": 0, "voucher_series": 0}
+
+    # Always save a pre-restore safety snapshot before touching business records
+    export_business_backup(db, business, label="Pre-Restore Safety Snapshot", persist_record=True)
 
     # Restore non-destructive master records & safe settings into current business
     existing_cust_names = {

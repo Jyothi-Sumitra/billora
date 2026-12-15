@@ -4,34 +4,28 @@ import {
   ArrowLeft,
   Bell,
   Building2,
-  CalendarRange,
   Database,
   FileText,
   History,
   Info,
+  MessageSquare,
   Palette,
-  Percent,
   Search,
   Shield,
-  Users,
-  Wallet,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { FinancialYearOption, VoucherSeries } from '../../types';
-import { UsersPage } from '../UsersPage';
-import { FinancialYearSettingsSection } from './FinancialYearSettingsSection';
 import { InvoiceSettingsSection } from './InvoiceSettingsSection';
 import {
   AboutSupportSection,
   AppearanceSettingsSection,
   AuditLogsSection,
   DataManagementSection,
+  FeedbackSettingsSection,
   NotificationsSettingsSection,
   SecuritySettingsSection,
 } from './OperationsSettingsSections';
-import { PaymentSettingsSection } from './PaymentSettingsSection';
 import { ProfileSettingsSection } from './ProfileSettingsSection';
-import { TaxSettingsSection } from './TaxSettingsSection';
 import { applyAppearancePreferences } from './theme';
 import { SettingsBundle } from './types';
 
@@ -62,38 +56,6 @@ const CATEGORIES: CategoryDef[] = [
     badge: (b) => `${b.invoice.voucher_prefix} · #${b.invoice.next_invoice_number}`,
   },
   {
-    id: 'tax',
-    title: 'Tax & GST Configuration',
-    description: 'Default GST slabs, CGST/SGST/IGST rules, HSN defaults, reverse charge, and rounding.',
-    keywords: 'gst cgst sgst igst hsn sac place of supply tax inclusive reverse charge rounding format',
-    icon: Percent,
-    badge: (b) => `Default ${b.tax.default_gst_rate}%`,
-  },
-  {
-    id: 'payment',
-    title: 'Payment Settings',
-    description: 'Bank, cash, UPI, cheque accounts, supported modes, BR/CR series, and FIFO allocation rules.',
-    keywords: 'bank cash upi cheque mode receipt br cr advance voucher allocation narration',
-    icon: Wallet,
-    badge: (b) => b.payment.default_payment_mode.replace('_', ' '),
-  },
-  {
-    id: 'financial-year',
-    title: 'Financial Year & Accounting',
-    description: 'Indian FY (Apr 1 – Mar 31), currency INR, formatting, period locking, and FY closing.',
-    keywords: 'fy financial year april march currency inr opening balance lock period close date format decimal',
-    icon: CalendarRange,
-    badge: (b) => `FY ${b.financial_year.active_financial_year}`,
-  },
-  {
-    id: 'users',
-    title: 'User & Access Management',
-    description: 'Create business users in PostgreSQL, assign Owner/Admin/Accountant/Staff/Viewer roles, reset passwords.',
-    keywords: 'users roles owner admin accountant staff viewer invite password access rbac permissions',
-    icon: Users,
-    badge: (b) => `${b.summary.user_count} Users`,
-  },
-  {
     id: 'notifications',
     title: 'Notifications & Reminders',
     description: 'Alerts for invoices, payments, overdue balances, backups, security, and email/WhatsApp readiness.',
@@ -104,31 +66,31 @@ const CATEGORIES: CategoryDef[] = [
   {
     id: 'appearance',
     title: 'Appearance & Preferences',
-    description: 'Light/dark theme, blue & cyan brand accents, table density, language, and landing page.',
-    keywords: 'theme dark light color accent sidebar language currency density dashboard zoom',
+    description: 'Choose Light or Dark theme mode for Solution Ultimate.',
+    keywords: 'theme dark light mode appearance',
     icon: Palette,
-    badge: (b) => (b.appearance.theme_mode === 'dark' ? 'Dark' : 'Light'),
+    badge: (b) => (b.appearance?.theme_mode === 'dark' ? 'Dark' : 'Light'),
   },
   {
     id: 'security',
     title: 'Security',
-    description: 'Change password, active session version, logout all devices, login history, and failed attempts.',
-    keywords: 'password session logout devices timeout login history failed 2fa recovery',
+    description: '30-minute verified password reset links, logout all devices, login history, and failed attempt alerts.',
+    keywords: 'password reset link email session logout devices timeout login history failed 2fa recovery',
     icon: Shield,
     badge: () => 'Protected',
   },
   {
     id: 'data',
     title: 'Data Management',
-    description: 'Encrypted or SHA-256 verified backup, restore, CSV exports, and duplicate-safe CSV imports.',
-    keywords: 'backup restore export csv import customers products invoices payments',
+    description: 'PostgreSQL backup snapshots, invoice integrity verification, encrypted restore, and CSV tools.',
+    keywords: 'backup restore integrity export csv import customers products invoices payments snapshot',
     icon: Database,
-    badge: (b) => (b.data.last_backup_at ? 'Backup Verified' : 'Manual Ready'),
+    badge: (b) => (b.data.last_backup_at ? `${b.data.backups?.length ?? 1} Snapshots` : 'Manual Ready'),
   },
   {
     id: 'audit-logs',
     title: 'Audit Logs',
-    description: 'Immutable append-only activity trail for settings, invoices, payments, customers, and users.',
+    description: 'Immutable append-only activity trail for settings, invoices, payments, customers, and backups.',
     keywords: 'audit trail history logs changes user actions immutable',
     icon: History,
     badge: (b) => `${b.summary.audit_count} Events`,
@@ -136,10 +98,18 @@ const CATEGORIES: CategoryDef[] = [
   {
     id: 'about',
     title: 'About & Support',
-    description: 'Solution Ultimate v0.2.0 release notes, documentation, support, licence, and sign out.',
-    keywords: 'about version release notes help support bug privacy terms licence logout',
+    description: 'Release notes, email support/bug report, sign out, and verified account deletion.',
+    keywords: 'about version release notes help support bug email sign out delete account',
     icon: Info,
     badge: () => 'v0.2.0',
+  },
+  {
+    id: 'feedback',
+    title: 'Feedback',
+    description: 'Share product feedback, feature ideas, or ratings directly with the developer.',
+    keywords: 'feedback rating review suggestion bug developer',
+    icon: MessageSquare,
+    badge: () => 'Feedback',
   },
 ];
 
@@ -234,14 +204,6 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <ProfileSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'invoice':
         return <InvoiceSettingsSection bundle={bundle} fys={fys} series={series} onSaved={loadAll} onDirtyChange={setDirty} />;
-      case 'tax':
-        return <TaxSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
-      case 'payment':
-        return <PaymentSettingsSection bundle={bundle} fys={fys} series={series} onSaved={loadAll} onDirtyChange={setDirty} />;
-      case 'financial-year':
-        return <FinancialYearSettingsSection bundle={bundle} fys={fys} onSaved={loadAll} onDirtyChange={setDirty} />;
-      case 'users':
-        return <UsersPage Shell={Shell} embedded />;
       case 'notifications':
         return <NotificationsSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'appearance':
@@ -254,6 +216,8 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <AuditLogsSection bundle={bundle} />;
       case 'about':
         return <AboutSupportSection bundle={bundle} />;
+      case 'feedback':
+        return <FeedbackSettingsSection bundle={bundle} />;
       default:
         return null;
     }
@@ -267,7 +231,7 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
             <div>
               <h1>Settings &amp; Business Configuration</h1>
               <p>
-                Solution Ultimate · {bundle.profile.name} · Signed in as {bundle.user.full_name} ({bundle.user.role})
+                Solution Ultimate · {bundle.profile.name} · Signed in as {bundle.user.full_name}
               </p>
             </div>
             <div className="settings-search-wrap">
@@ -275,7 +239,7 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search settings (e.g. GSTIN, BR/CR, logo, backup...)"
+                placeholder="Search settings (e.g. logo, template, reset, backup...)"
                 aria-label="Search settings"
               />
             </div>

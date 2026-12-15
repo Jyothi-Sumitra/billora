@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, BarChart3, LayoutDashboard, LogOut, Plus, Receipt, Settings, ShieldCheck, Users, Package, History as HistoryIcon, Upload } from 'lucide-react';
+import { BookOpen, BarChart3, LayoutDashboard, LogOut, Plus, Receipt, Settings, Users, Package, History as HistoryIcon, Upload } from 'lucide-react';
 import './styles.css';
 import { API, api, authHeaders, openAuthBlob } from './services/api';
 import { Customer, Product } from './types';
@@ -9,7 +9,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
 import { InvoiceHistoryPage } from './pages/InvoiceHistoryPage';
 import { PaymentsPage } from './pages/PaymentsPage';
-import { UsersPage } from './pages/UsersPage';
+import { LoginPage, OnboardingPage, RegisterPage, ResetPasswordPage } from './pages/AuthPages';
 import { SettingsPage } from './pages/settings/SettingsPage';
 import { applyAppearancePreferences } from './pages/settings/theme';
 import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
@@ -29,18 +29,15 @@ document.addEventListener(
 function Shell({ children }: { children: React.ReactNode }) {
   const nav = useNavigate();
   const loc = useLocation();
-  const [role, setRole] = useState<string>('');
   useEffect(() => {
     if (!localStorage.getItem('token')) return;
-    api<{ user?: { role?: string }; appearance?: { theme_mode?: string; accent_color?: string; table_density?: string } }>('/api/settings/all')
+    api<{ appearance?: { theme_mode?: string } }>('/api/settings/all')
       .then((res) => {
-        if (res?.user?.role) setRole(res.user.role);
         if (res?.appearance) applyAppearancePreferences(res.appearance);
       })
       .catch(() => {});
   }, []);
   const cls = (path: string) => (loc.pathname.startsWith(path) ? 'active-nav' : '');
-  const canManageUsers = role === 'OWNER' || role === 'ADMIN';
   return (
     <div className="app">
       <aside className="no-print">
@@ -55,7 +52,6 @@ function Shell({ children }: { children: React.ReactNode }) {
         <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments & Vouchers</Link>
         <Link className={cls('/products')} to="/products"><Package size={16} /> Products</Link>
         <Link className={cls('/reports')} to="/reports"><BarChart3 size={16} /> Reports</Link>
-        <Link className={cls('/users')} to="/users"><ShieldCheck size={16} /> {canManageUsers ? 'Users & Access' : 'Account Security'}</Link>
         <Link className={cls('/settings')} to="/settings"><Settings size={16} /> Settings</Link>
         <Link className={cls('/template')} to="/template"><Upload size={16} /> Invoice Template</Link>
         <button onClick={() => { localStorage.clear(); nav('/login'); }}>
@@ -63,93 +59,6 @@ function Shell({ children }: { children: React.ReactNode }) {
         </button>
       </aside>
       <main>{children}</main>
-    </div>
-  );
-}
-
-function Login() {
-  const nav = useNavigate();
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const body = new URLSearchParams({ username: email, password });
-      const r = await fetch(API + '/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-      });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.detail);
-      localStorage.setItem('token', d.access_token);
-      nav('/dashboard');
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-  return (
-    <div className="auth">
-      <form onSubmit={submit}>
-        <h1>Billora</h1>
-        <p>Sign in to manage GST invoices, vouchers, and customer accounts.</p>
-        {error && <div className="error">{error}</div>}
-        <label>Email<input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
-        <label>Password<input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-        <button className="primary">Sign in</button>
-        <p>New business? <Link to="/register">Register and configure it</Link></p>
-      </form>
-    </div>
-  );
-}
-
-function Register() {
-  const nav = useNavigate();
-  const [form, setForm] = useState<any>({
-    full_name: '',
-    email: '',
-    password: '',
-    name: '',
-    address: '',
-    state: 'Andhra Pradesh',
-    state_code: '37',
-    invoice_prefix: 'GST',
-    starting_invoice_number: 1,
-  });
-  const [error, setError] = useState('');
-  const set = (k: string, v: string) => setForm((f: any) => ({ ...f, [k]: v }));
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const a = await api('/api/auth/register', {
-        method: 'POST',
-        headers: {},
-        body: JSON.stringify({ full_name: form.full_name, email: form.email, password: form.password }),
-      });
-      localStorage.setItem('token', a.access_token);
-      await api('/api/business', { method: 'POST', body: JSON.stringify(form) });
-      nav('/dashboard');
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-  return (
-    <div className="auth">
-      <form onSubmit={submit}>
-        <h1>Set up your business</h1>
-        {error && <div className="error">{error}</div>}
-        <label>Your name<input required value={form.full_name} onChange={(e) => set('full_name', e.target.value)} /></label>
-        <label>Email<input required type="email" value={form.email} onChange={(e) => set('email', e.target.value)} /></label>
-        <label>Password<input required type="password" minLength={8} placeholder="Min 8 chars (A-Z, a-z, 0-9)" value={form.password} onChange={(e) => set('password', e.target.value)} /></label>
-        <label>Business name<input required value={form.name} onChange={(e) => set('name', e.target.value)} /></label>
-        <label>Business address<textarea required value={form.address} onChange={(e) => set('address', e.target.value)} /></label>
-        <div className="item">
-          <label>State<input required value={form.state} onChange={(e) => set('state', e.target.value)} /></label>
-          <label>State code<input required pattern="[0-9]{2}" value={form.state_code} onChange={(e) => set('state_code', e.target.value)} /></label>
-        </div>
-        <button className="primary">Create business</button>
-      </form>
     </div>
   );
 }
@@ -573,8 +482,10 @@ function App() {
   const hasToken = Boolean(localStorage.getItem('token'));
   return (
     <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
+      <Route path="/onboarding" element={<OnboardingPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route path="/dashboard" element={<DashboardPage Shell={Shell} />} />
       <Route path="/invoices/new" element={<CreateInvoice />} />
       <Route path="/party-ledger" element={<CustomerAccountsPage Shell={Shell} />} />
@@ -583,13 +494,12 @@ function App() {
       <Route path="/payments" element={<PaymentsPage Shell={Shell} />} />
       <Route path="/products" element={<Catalogue kind="products" />} />
       <Route path="/customers" element={<Catalogue kind="customers" />} />
-      <Route path="/users" element={<UsersPage Shell={Shell} />} />
       <Route path="/settings" element={<SettingsPage Shell={Shell} />} />
       <Route path="/settings/:category" element={<SettingsPage Shell={Shell} />} />
       <Route path="/voucher-series" element={<VoucherSettingsPage Shell={Shell} />} />
       <Route path="/template" element={<Template />} />
       <Route path="/invoices" element={<InvoiceHistoryPage Shell={Shell} />} />
-      <Route path="*" element={hasToken ? <DashboardPage Shell={Shell} /> : <Login />} />
+      <Route path="*" element={hasToken ? <DashboardPage Shell={Shell} /> : <LoginPage />} />
     </Routes>
   );
 }

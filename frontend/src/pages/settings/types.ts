@@ -1,9 +1,22 @@
+export interface BackupSnapshotMeta {
+  id: number;
+  label: string;
+  checksum_sha256: string;
+  encrypted: boolean;
+  size_bytes: number;
+  record_counts: Record<string, number>;
+  created_at: string | null;
+}
+
 export interface SettingsBundle {
+  support_email?: string;
   user: {
     id: number;
     full_name: string;
     email: string;
     role: 'OWNER' | 'ADMIN' | 'ACCOUNTANT' | 'STAFF' | 'VIEWER';
+    auth_provider?: string;
+    email_verified?: boolean;
   };
   summary: {
     user_count: number;
@@ -132,5 +145,6 @@ export interface SettingsBundle {
   data: {
     auto_backup_enabled: boolean;
     last_backup_at: string | null;
+    backups?: BackupSnapshotMeta[];
   };
 }

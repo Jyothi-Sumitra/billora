@@ -14,9 +14,21 @@ def _normalize_postgres_url(url: str) -> str:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     database_url: str = ""
+    platform_database_url: str = ""
     secret_key: str = "development-only-change-me"
     access_token_expire_minutes: int = 480
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    google_client_id: str = ""
+    support_email: str = "jyothisumitravaddi@gmail.com"
+    frontend_url: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    resend_api_key: str = ""
+    resend_from: str = ""
 
     def model_post_init(self, __context) -> None:
         raw = (
@@ -31,6 +43,8 @@ class Settings(BaseSettings):
         if not raw:
             raise ValueError("DATABASE_URL (or POSTGRES_URL) environment variable is required")
         self.database_url = _normalize_postgres_url(raw)
+        if self.platform_database_url:
+            self.platform_database_url = _normalize_postgres_url(self.platform_database_url)
 
     @property
     def origins(self) -> list[str]:

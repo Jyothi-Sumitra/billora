@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_business, current_user, require_roles
 from app.core.config import get_settings
 from app.core.database import Base, engine, get_db
+from app.core.platform_db import get_platform_db, init_platform_schema
 from app.core.security import (
     check_login_rate_limit,
     clear_failed_logins,
@@ -26,18 +29,25 @@ from app.core.security import (
 from app.models import (
     AuditLog,
     Business,
+    BusinessBackup,
     BusinessSettings,
     Customer,
     CustomerTransaction,
+    EmailOtp,
+    FeedbackEntry,
     FinancialAdjustment,
     Invoice,
     InvoiceStatus,
     InvoiceTemplate,
     LoginEvent,
+    LoginSecurityState,
     OpeningBalance,
+    PasswordResetToken,
     PaymentAllocation,
     PaymentReceipt,
     PaymentStatus,
+    PlatformRegisteredBusiness,
+    PlatformRegisteredUser,
     Product,
     User,
     UserRole,
@@ -52,11 +62,16 @@ from app.schemas import (
     ChangePasswordIn,
     CustomerIn,
     CustomerOut,
+    DeleteAccountIn,
+    FeedbackIn,
     FinancialAdjustmentIn,
+    GoogleLoginIn,
     InvoiceCancelIn,
     InvoiceIn,
     OpeningBalanceIn,
     OpeningBalanceOut,
+    PasswordResetConfirmIn,
+    PasswordResetRequestIn,
     PaymentIn,
     PaymentPreviewIn,
     PaymentReceiptOut,
@@ -65,7 +80,7 @@ from app.schemas import (
     ProductIn,
     ProductOut,
     RegisterIn,
-    SettingsAppearanceIn,
+    RegisterOtpVerifyIn,
     SettingsFinancialYearIn,
     SettingsInvoiceIn,
     SettingsNotificationsIn,
@@ -73,6 +88,7 @@ from app.schemas import (
     SettingsProfileIn,
     SettingsSecurityIn,
     SettingsTaxIn,
+    ThemePreferenceIn,
     TokenOut,
     UserCreateIn,
     UserOut,
@@ -89,7 +105,18 @@ from app.services.data_mgmt import (
     export_payments_csv,
     import_customers_csv,
     import_products_csv,
+    list_business_backups,
     restore_business_backup,
+    verify_invoice_and_data_integrity,
+)
+from app.services.google_auth import verify_google_id_token
+from app.services.mailer import (
+    is_email_configured,
+    send_account_locked_email,
+    send_email_best_effort,
+    send_failed_attempts_warning_email,
+    send_password_reset_email,
+    send_registration_otp_email,
 )
 from app.services.financial_year import available_financial_years, date_to_fy_short
 from app.services.dashboard import get_dashboard_data
@@ -201,10 +228,71 @@ def _ensure_postgres_user_columns() -> None:
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS recovery_email VARCHAR(255);",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS auto_backup_enabled BOOLEAN NOT NULL DEFAULT FALSE;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS last_backup_at TIMESTAMP;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(30) NOT NULL DEFAULT 'email';",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(120);",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;",
+        "CREATE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;",
     ]
     with engine.begin() as conn:
         for sql in stmts:
             conn.execute(text(sql))
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _sync_platform_user(platform_db: Session, u: User) -> None:
+    rec = platform_db.query(PlatformRegisteredUser).filter_by(app_user_id=u.id).first()
+    if not rec:
+        rec = PlatformRegisteredUser(app_user_id=u.id, email=u.email, full_name=u.full_name)
+        platform_db.add(rec)
+    rec.email = u.email
+    rec.full_name = u.full_name
+    rec.auth_provider = u.auth_provider or "email"
+    rec.email_verified = bool(u.email_verified)
+    rec.business_id = u.business_id
+    rec.role = u.role.value if hasattr(u.role, "value") else str(u.role)
+    rec.active = bool(u.active)
+    rec.deleted_at = u.deleted_at
+    rec.last_login_at = u.last_login_at
+    platform_db.commit()
+
+
+def _sync_platform_business(platform_db: Session, b: Business, owner_email: str) -> None:
+    rec = platform_db.query(PlatformRegisteredBusiness).filter_by(app_business_id=b.id).first()
+    if not rec:
+        rec = PlatformRegisteredBusiness(
+            app_business_id=b.id,
+            owner_user_id=b.owner_id,
+            owner_email=owner_email,
+            name=b.name,
+            state=b.state,
+            state_code=b.state_code,
+        )
+        platform_db.add(rec)
+    rec.owner_email = owner_email
+    rec.name = b.name
+    rec.gstin = b.gstin
+    rec.business_type = b.business_type
+    rec.state = b.state
+    rec.state_code = b.state_code
+    rec.active = bool(b.active)
+    rec.deleted_at = b.deleted_at
+    platform_db.commit()
+
+
+def _resolve_frontend_origin(request: Request) -> str:
+    cfg = get_settings().frontend_url.strip().rstrip("/")
+    if cfg:
+        return cfg
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin:
+        return origin
+    return str(request.base_url).rstrip("/")
 
 
 @asynccontextmanager
@@ -212,6 +300,13 @@ async def lifespan(_app: FastAPI):
     try:
         Base.metadata.create_all(bind=engine)
         _ensure_postgres_user_columns()
+        init_platform_schema()
+        with next(get_db()) as app_db, next(get_platform_db()) as plat_db:
+            for u in app_db.query(User).all():
+                _sync_platform_user(plat_db, u)
+            for b in app_db.query(Business).all():
+                owner = app_db.get(User, b.owner_id)
+                _sync_platform_business(plat_db, b, owner.email if owner else "")
     except Exception:
         pass
     yield
@@ -233,46 +328,365 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/api/auth/register", response_model=TokenOut)
-def register(data: RegisterIn, db: Session = Depends(get_db)):
-    if db.query(User).filter_by(email=data.email.lower()).first():
+@app.get("/api/auth/providers")
+def auth_providers():
+    s = get_settings()
+    return {
+        "google_enabled": bool(s.google_client_id),
+        "google_client_id": s.google_client_id or None,
+        "email_configured": is_email_configured(),
+        "support_email": s.support_email,
+    }
+
+
+@app.post("/api/auth/register/request-otp")
+def request_register_otp(
+    data: RegisterIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    email = data.email.lower().strip()
+    existing = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
+    if existing:
         raise HTTPException(409, "Email already registered")
-    u = User(
-        email=data.email.lower(),
+
+    now = _utc_now_naive()
+    platform_db.query(EmailOtp).filter(
+        EmailOtp.email == email,
+        EmailOtp.consumed_at.is_(None),
+    ).update({"consumed_at": now})
+
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    otp_hash = hashlib.sha256(otp.encode("utf-8")).hexdigest()
+    rec = EmailOtp(
+        email=email,
         full_name=data.full_name.strip(),
         password_hash=hash_password(data.password),
+        otp_hash=otp_hash,
+        attempts=0,
+        max_attempts=5,
+        expires_at=now + timedelta(minutes=10),
+    )
+    platform_db.add(rec)
+    platform_db.commit()
+
+    try:
+        send_registration_otp_email(email, data.full_name.strip(), otp)
+    except Exception:
+        platform_db.delete(rec)
+        platform_db.commit()
+        raise
+
+    return {"otp_sent": True, "email": email, "expires_minutes": 10}
+
+
+@app.post("/api/auth/register/verify-otp")
+def verify_register_otp(
+    data: RegisterOtpVerifyIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    email = data.email.lower().strip()
+    existing = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
+    if existing:
+        raise HTTPException(409, "Email already registered")
+
+    now = _utc_now_naive()
+    rec = (
+        platform_db.query(EmailOtp)
+        .filter(EmailOtp.email == email, EmailOtp.consumed_at.is_(None))
+        .order_by(EmailOtp.id.desc())
+        .first()
+    )
+    if not rec:
+        raise HTTPException(400, "No active OTP verification found. Please request a new code.")
+    if now > rec.expires_at:
+        raise HTTPException(400, "Verification OTP has expired. Please request a new code.")
+    if rec.attempts >= rec.max_attempts:
+        raise HTTPException(429, "Too many incorrect OTP attempts. Please request a new code.")
+
+    cand_hash = hashlib.sha256(data.otp.strip().encode("utf-8")).hexdigest()
+    if not secrets.compare_digest(cand_hash, rec.otp_hash):
+        rec.attempts += 1
+        platform_db.commit()
+        raise HTTPException(400, f"Incorrect verification code ({rec.max_attempts - rec.attempts} attempts left).")
+
+    rec.consumed_at = now
+    u = User(
+        email=email,
+        full_name=rec.full_name,
+        password_hash=rec.password_hash,
         role=UserRole.OWNER,
         active=True,
+        auth_provider="email",
+        email_verified=True,
         token_version=1,
     )
     db.add(u)
     db.commit()
     db.refresh(u)
-    return TokenOut(access_token=create_access_token(str(u.id), u.token_version, u.role.value))
+    platform_db.commit()
+    _sync_platform_user(platform_db, u)
+
+    token = create_access_token(str(u.id), u.token_version, u.role.value)
+    return {"access_token": token, "token_type": "bearer", "needs_business_setup": True}
 
 
-@app.post("/api/auth/login", response_model=TokenOut)
-def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+@app.post("/api/auth/google")
+def google_login(
+    request: Request,
+    data: GoogleLoginIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    info = verify_google_id_token(data.id_token)
+    email = info["email"]
+    client_ip = request.client.host if request.client else "unknown"
+    ua = request.headers.get("user-agent")
+
+    u = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
+    if u:
+        if not u.active:
+            record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Account disabled")
+            raise HTTPException(403, "User account has been deactivated.")
+        if not u.google_sub:
+            u.google_sub = info["google_sub"]
+        u.email_verified = True
+        u.last_login_at = datetime.now(timezone.utc)
+        db.commit()
+    else:
+        u = User(
+            email=email,
+            full_name=info["full_name"],
+            password_hash=hash_password(secrets.token_urlsafe(32)),
+            role=UserRole.OWNER,
+            active=True,
+            auth_provider="google",
+            email_verified=True,
+            google_sub=info["google_sub"],
+            token_version=1,
+            last_login_at=datetime.now(timezone.utc),
+        )
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+
+    record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
+    _sync_platform_user(platform_db, u)
+    has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
+    token = create_access_token(str(u.id), u.token_version, u.role.value)
+    return {"access_token": token, "token_type": "bearer", "needs_business_setup": not has_biz}
+
+
+@app.post("/api/auth/login")
+def login(
+    request: Request,
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
     email = form.username.lower().strip()
     client_ip = request.client.host if request.client else "unknown"
     rate_key = f"{client_ip}:{email}"
+    now = _utc_now_naive()
+
+    sec_state = platform_db.get(LoginSecurityState, email)
+    if sec_state and sec_state.locked_until:
+        if now < sec_state.locked_until:
+            remaining_mins = max(1, int((sec_state.locked_until - now).total_seconds() // 60) + 1)
+            raise HTTPException(
+                429,
+                f"Account access blocked for security after repeated failed attempts. Try again in {remaining_mins} minute(s).",
+            )
+        sec_state.consecutive_failures = 0
+        sec_state.locked_until = None
+        sec_state.alert_5_sent_at = None
+        sec_state.lock_email_sent_at = None
+        platform_db.commit()
+
     check_login_rate_limit(rate_key)
 
-    u = db.query(User).filter_by(email=email).first()
+    u = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
     ua = request.headers.get("user-agent")
     if not u or not verify_password(form.password, u.password_hash):
         record_failed_login(rate_key)
         record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Invalid credentials")
+
+        if u and u.active:
+            if not sec_state:
+                sec_state = LoginSecurityState(email=email, consecutive_failures=0)
+                platform_db.add(sec_state)
+            sec_state.consecutive_failures += 1
+            if sec_state.consecutive_failures == 5:
+                send_failed_attempts_warning_email(u.email, 5, client_ip)
+                sec_state.alert_5_sent_at = now
+            elif sec_state.consecutive_failures > 10:
+                sec_state.locked_until = now + timedelta(hours=1)
+                send_account_locked_email(u.email, sec_state.consecutive_failures, client_ip)
+                sec_state.lock_email_sent_at = now
+                platform_db.commit()
+                raise HTTPException(
+                    429,
+                    "Access blocked for 1 hour due to more than 10 failed login attempts. An alert email has been sent.",
+                )
+            platform_db.commit()
+
         raise HTTPException(401, "Incorrect email or password", headers={"WWW-Authenticate": "Bearer"})
+
     if not u.active:
         record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Account disabled")
-        raise HTTPException(403, "User account has been deactivated. Contact your business administrator.")
+        raise HTTPException(403, "User account has been deactivated or deleted.")
 
     clear_failed_logins(rate_key)
+    if sec_state:
+        sec_state.consecutive_failures = 0
+        sec_state.locked_until = None
+        sec_state.alert_5_sent_at = None
+        sec_state.lock_email_sent_at = None
+        platform_db.commit()
+
     u.last_login_at = datetime.now(timezone.utc)
     db.commit()
     record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
-    return TokenOut(access_token=create_access_token(str(u.id), u.token_version, u.role.value))
+    _sync_platform_user(platform_db, u)
+
+    has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
+    return {
+        "access_token": create_access_token(str(u.id), u.token_version, u.role.value),
+        "token_type": "bearer",
+        "needs_business_setup": not has_biz,
+    }
+
+
+def _issue_and_send_reset_link(request: Request, u: User, platform_db: Session) -> dict:
+    raw_token = secrets.token_urlsafe(48)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    now = _utc_now_naive()
+    rec = PasswordResetToken(
+        user_id=u.id,
+        email=u.email,
+        token_hash=token_hash,
+        expires_at=now + timedelta(minutes=30),
+    )
+    platform_db.add(rec)
+    platform_db.commit()
+
+    origin = _resolve_frontend_origin(request)
+    reset_url = f"{origin}/reset-password?token={raw_token}"
+    try:
+        send_password_reset_email(u.email, reset_url)
+    except Exception:
+        platform_db.delete(rec)
+        platform_db.commit()
+        raise
+    return {"sent": True, "email": u.email, "expires_minutes": 30}
+
+
+@app.post("/api/auth/password-reset/request")
+def request_password_reset(
+    request: Request,
+    data: PasswordResetRequestIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    email = data.email.lower().strip()
+    u = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None), User.active.is_(True)).first()
+    if not u:
+        raise HTTPException(404, "No registered account found with that email address.")
+    return _issue_and_send_reset_link(request, u, platform_db)
+
+
+@app.post("/api/settings/security/request-password-reset")
+def request_security_password_reset(
+    request: Request,
+    user: User = Depends(current_user),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return _issue_and_send_reset_link(request, user, platform_db)
+
+
+@app.get("/api/auth/password-reset/validate")
+def validate_password_reset_token(token: str = Query(..., min_length=10), platform_db: Session = Depends(get_platform_db)):
+    token_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+    rec = platform_db.query(PasswordResetToken).filter_by(token_hash=token_hash).first()
+    now = _utc_now_naive()
+    if not rec or rec.used_at is not None or now > rec.expires_at:
+        raise HTTPException(400, "This password reset link is invalid or has expired (links expire after 30 minutes).")
+    return {"valid": True, "email": rec.email}
+
+
+@app.post("/api/auth/password-reset/confirm")
+def confirm_password_reset(
+    data: PasswordResetConfirmIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    token_hash = hashlib.sha256(data.token.strip().encode("utf-8")).hexdigest()
+    rec = platform_db.query(PasswordResetToken).filter_by(token_hash=token_hash).first()
+    now = _utc_now_naive()
+    if not rec or rec.used_at is not None or now > rec.expires_at:
+        raise HTTPException(400, "This password reset link is invalid or has expired.")
+
+    u = db.get(User, rec.user_id)
+    if not u or not u.active or u.deleted_at is not None:
+        raise HTTPException(404, "Account is no longer active.")
+
+    u.password_hash = hash_password(data.new_password)
+    u.auth_provider = "email" if u.auth_provider != "google" else "google"
+    u.token_version += 1
+    rec.used_at = now
+
+    sec_state = platform_db.get(LoginSecurityState, u.email.lower())
+    if sec_state:
+        sec_state.consecutive_failures = 0
+        sec_state.locked_until = None
+        sec_state.alert_5_sent_at = None
+        sec_state.lock_email_sent_at = None
+
+    biz_id = u.business_id or (u.business.id if u.business else None)
+    if biz_id:
+        log_audit(db, biz_id, u, "PASSWORD_RESET_COMPLETED", "USER", u.id, "Password updated via verified email reset link")
+    db.commit()
+    platform_db.commit()
+    return {"reset": True}
+
+
+@app.post("/api/auth/delete-account")
+def delete_own_account(
+    data: DeleteAccountIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    if data.confirmation_text.strip().upper() != "DELETE MY ACCOUNT":
+        raise HTTPException(422, 'Please type "DELETE MY ACCOUNT" exactly to confirm.')
+    if user.auth_provider == "google":
+        if not data.confirm_email or data.confirm_email.strip().lower() != user.email.lower():
+            raise HTTPException(422, "Please confirm your registered Google email address.")
+    else:
+        if not data.password or not verify_password(data.password, user.password_hash):
+            raise HTTPException(400, "Incorrect password confirmation.")
+
+    now = _utc_now_naive()
+    orig_email = user.email
+    b = db.get(Business, user.business_id) if user.business_id else db.query(Business).filter_by(owner_id=user.id).first()
+    if b:
+        try:
+            export_business_backup(db, b, label="Pre-Account-Deletion Archive", user_id=user.id, persist_record=True)
+        except Exception:
+            pass
+        b.active = False
+        b.deleted_at = now
+        log_audit(db, b.id, user, "ACCOUNT_DELETED", "USER", user.id, f"Account {orig_email} deleted by owner")
+        _sync_platform_business(platform_db, b, orig_email)
+
+    user.active = False
+    user.deleted_at = now
+    user.token_version += 1
+    user.email = f"{orig_email}.deleted.{user.id}.{int(now.timestamp())}"
+    db.commit()
+    _sync_platform_user(platform_db, user)
+    return {"deleted": True}
 
 
 @app.post("/api/auth/logout-all")
@@ -301,7 +715,12 @@ def change_password(data: ChangePasswordIn, user: User = Depends(current_user), 
 
 
 @app.post("/api/business")
-def create_business(data: BusinessIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def create_business(
+    data: BusinessIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
     if db.query(Business).filter_by(owner_id=user.id).first() or user.business_id:
         raise HTTPException(409, "Business already configured")
     b = Business(
@@ -344,6 +763,9 @@ def create_business(data: BusinessIn, user: User = Depends(current_user), db: Se
         )
     )
     db.commit()
+    db.refresh(b)
+    _sync_platform_user(platform_db, user)
+    _sync_platform_business(platform_db, b, user.email)
     return {"id": b.id, "name": b.name}
 
 
@@ -1322,7 +1744,15 @@ def get_all_settings(user: User = Depends(current_user), b: Business = Depends(c
     user_count = db.query(User).filter(or_(User.business_id == b.id, User.id == b.owner_id)).count()
     audit_count = db.query(AuditLog).filter_by(business_id=b.id).count()
     return {
-        "user": {"id": user.id, "full_name": user.full_name, "email": user.email, "role": user.role.value},
+        "support_email": get_settings().support_email,
+        "user": {
+            "id": user.id,
+            "full_name": user.full_name,
+            "email": user.email,
+            "role": user.role.value,
+            "auth_provider": user.auth_provider,
+            "email_verified": user.email_verified,
+        },
         "summary": {
             "user_count": user_count,
             "audit_count": audit_count,
@@ -1450,6 +1880,7 @@ def get_all_settings(user: User = Depends(current_user), b: Business = Depends(c
         "data": {
             "auto_backup_enabled": s.auto_backup_enabled,
             "last_backup_at": s.last_backup_at.isoformat() if s.last_backup_at else None,
+            "backups": list_business_backups(db, b.id),
         },
     }
 
@@ -1461,6 +1892,7 @@ def update_settings_profile(
     actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     s = _get_or_create_settings(db, b)
     prev = {"name": b.name, "gstin": b.gstin, "state_code": b.state_code}
@@ -1481,6 +1913,7 @@ def update_settings_profile(
         ip_address=request.client.host if request.client else None,
     )
     db.commit()
+    _sync_platform_business(platform_db, b, actor.email)
     return {"saved": True}
 
 
@@ -1667,17 +2100,16 @@ def update_settings_notifications(
 
 @app.put("/api/settings/appearance")
 def update_settings_appearance(
-    data: SettingsAppearanceIn,
+    data: ThemePreferenceIn,
     actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
     s = _get_or_create_settings(db, b)
-    for field, value in data.model_dump().items():
-        setattr(s, field, value)
-    log_audit(db, b.id, actor, "SETTINGS_APPEARANCE_UPDATED", "BUSINESS_SETTINGS", b.id, f"Updated theme/UI preferences ({data.theme_mode})")
+    s.theme_mode = data.theme_mode
+    log_audit(db, b.id, actor, "SETTINGS_APPEARANCE_UPDATED", "BUSINESS_SETTINGS", b.id, f"Updated theme mode ({data.theme_mode})")
     db.commit()
-    return {"saved": True}
+    return {"saved": True, "theme_mode": s.theme_mode}
 
 
 @app.get("/api/settings/security")
@@ -1731,13 +2163,48 @@ def create_data_backup(
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
-    filename, content, encrypted, checksum = export_business_backup(db, b, passphrase=data.passphrase)
-    log_audit(db, b.id, actor, "DATA_BACKUP_CREATED", "BACKUP", b.id, f"Downloaded {'encrypted ' if encrypted else ''}backup ({checksum[:12]})", commit=True)
+    filename, content, encrypted, checksum = export_business_backup(db, b, passphrase=data.passphrase, label="Manual Backup", user_id=actor.id)
+    log_audit(db, b.id, actor, "DATA_BACKUP_CREATED", "BACKUP", b.id, f"Created & downloaded {'encrypted ' if encrypted else ''}backup ({checksum[:12]})", commit=True)
     return Response(
         content,
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/settings/data/backups")
+def get_backups_list(
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    return list_business_backups(db, b.id)
+
+
+@app.get("/api/settings/data/backups/{backup_id}/download")
+def download_saved_backup(
+    backup_id: int,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    rec = db.query(BusinessBackup).filter_by(id=backup_id, business_id=b.id).first()
+    if not rec:
+        raise HTTPException(404, "Backup snapshot not found")
+    ext = "enc.json" if rec.encrypted else "json"
+    fname = f"solution-ultimate-backup-{rec.id}.{ext}"
+    return Response(rec.snapshot_bytes, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@app.post("/api/settings/data/verify-integrity")
+def verify_data_integrity_endpoint(
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    res = verify_invoice_and_data_integrity(db, b.id)
+    log_audit(db, b.id, actor, "DATA_INTEGRITY_VERIFIED", "BACKUP", b.id, f"Verified {res['issued_invoices']} issued invoices ({len(res['issues'])} issues)", commit=True)
+    return res
 
 
 @app.post("/api/settings/data/restore")
@@ -1851,3 +2318,61 @@ def list_audit_logs(
             for r in rows
         ],
     }
+
+
+@app.post("/api/settings/feedback")
+def submit_feedback(
+    data: FeedbackIn,
+    user: User = Depends(current_user),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    entry = FeedbackEntry(
+        app_business_id=b.id,
+        app_user_id=user.id,
+        user_email=user.email,
+        business_name=b.name,
+        category=data.category.strip(),
+        rating=data.rating,
+        subject=data.subject.strip(),
+        message=data.message.strip(),
+    )
+    platform_db.add(entry)
+    platform_db.commit()
+    platform_db.refresh(entry)
+    log_audit(db, b.id, user, "FEEDBACK_SUBMITTED", "FEEDBACK", entry.id, f"[{data.category}] {data.subject}", commit=True)
+    support_email = get_settings().support_email
+    send_email_best_effort(
+        support_email,
+        f"[Solution Ultimate Feedback] {data.subject} ({data.rating}/5)",
+        f"<p><strong>From:</strong> {user.full_name} ({user.email}) — {b.name}</p><p><strong>Category:</strong> {data.category} · <strong>Rating:</strong> {data.rating}/5</p><p>{data.message}</p>",
+        f"From: {user.full_name} ({user.email}) - {b.name}\nCategory: {data.category} ({data.rating}/5)\n\n{data.message}",
+    )
+    return {"id": entry.id, "submitted": True}
+
+
+@app.get("/api/settings/feedback")
+def list_my_feedback(
+    user: User = Depends(current_user),
+    b: Business = Depends(current_business),
+    platform_db: Session = Depends(get_platform_db),
+):
+    rows = (
+        platform_db.query(FeedbackEntry)
+        .filter_by(app_business_id=b.id)
+        .order_by(FeedbackEntry.id.desc())
+        .limit(20)
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "category": r.category,
+            "rating": r.rating,
+            "subject": r.subject,
+            "message": r.message,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]

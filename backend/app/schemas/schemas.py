@@ -424,3 +424,43 @@ class BackupRequestIn(BaseModel):
 class RestoreBackupIn(BaseModel):
     confirm: bool = False
     passphrase: str | None = None
+
+
+class RegisterOtpVerifyIn(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=4, max_length=10)
+
+
+class GoogleLoginIn(BaseModel):
+    id_token: str = Field(min_length=10)
+
+
+class PasswordResetRequestIn(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmIn(BaseModel):
+    token: str = Field(min_length=10)
+    new_password: str = Field(min_length=8)
+
+    @field_validator("new_password")
+    @classmethod
+    def _strong_pw(cls, v: str) -> str:
+        return validate_password_strength(v)
+
+
+class DeleteAccountIn(BaseModel):
+    confirmation_text: str = Field(min_length=1, max_length=100)
+    password: str | None = None
+    confirm_email: EmailStr | None = None
+
+
+class FeedbackIn(BaseModel):
+    category: str = Field(default="General", max_length=50)
+    rating: int = Field(default=5, ge=1, le=5)
+    subject: str = Field(min_length=2, max_length=200)
+    message: str = Field(min_length=3, max_length=4000)
+
+
+class ThemePreferenceIn(BaseModel):
+    theme_mode: str = Field(default="light", pattern=r"^(light|dark)$")

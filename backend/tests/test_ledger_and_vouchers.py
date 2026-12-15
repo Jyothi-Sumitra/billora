@@ -1,7 +1,8 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from io import BytesIO
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -12,9 +13,21 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.database import Base, get_db
+from app.core.platform_db import PlatformBase, get_platform_db
+from app.core.security import clear_failed_logins
 from app.main import app
-from app.models import Business, Customer, Invoice, InvoiceStatus
+from app.models import (
+    Business,
+    Customer,
+    FeedbackEntry,
+    Invoice,
+    InvoiceStatus,
+    PasswordResetToken,
+    PlatformRegisteredBusiness,
+    PlatformRegisteredUser,
+)
 from app.pdf.invoice import render_invoice
+from app.services.mailer import set_test_mail_hook
 
 
 @pytest.fixture()
@@ -24,8 +37,19 @@ def test_ctx():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    platform_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        execution_options={"schema_translate_map": {"platform": None}},
+    )
     TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    PlatformTestingSessionLocal = sessionmaker(bind=platform_engine, autoflush=False, autocommit=False)
     Base.metadata.create_all(bind=engine)
+    PlatformBase.metadata.create_all(bind=platform_engine)
+
+    sent_emails: list[dict] = []
+    set_test_mail_hook(lambda to, subj, html, txt: sent_emails.append({"to": to, "subject": subj, "html": html, "text": txt}))
 
     def override_get_db():
         db = TestingSessionLocal()
@@ -34,17 +58,37 @@ def test_ctx():
         finally:
             db.close()
 
+    def override_get_platform_db():
+        db = PlatformTestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_platform_db] = override_get_platform_db
     client = TestClient(app)
+    client._sent_emails = sent_emails  # type: ignore[attr-defined]
+    client._platform_db_factory = PlatformTestingSessionLocal  # type: ignore[attr-defined]
     yield client, TestingSessionLocal
+    set_test_mail_hook(None)
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
+    PlatformBase.metadata.drop_all(bind=platform_engine)
 
 
 def _setup_business(client: TestClient, email: str, name: str, state_code: str = "37"):
-    reg = client.post(
-        "/api/auth/register",
+    req_otp = client.post(
+        "/api/auth/register/request-otp",
         json={"email": email, "password": "Password123!", "full_name": f"Owner {name}"},
+    )
+    assert req_otp.status_code == 200, req_otp.text
+    last_mail = [m for m in client._sent_emails if m["to"] == email][-1]  # type: ignore[attr-defined]
+    m_otp = re.search(r"\b(\d{6})\b", last_mail["text"])
+    assert m_otp, f"OTP not found in email: {last_mail['text']}"
+    reg = client.post(
+        "/api/auth/register/verify-otp",
+        json={"email": email, "otp": m_otp.group(1)},
     )
     assert reg.status_code == 200, reg.text
     token = reg.json()["access_token"]
@@ -385,12 +429,23 @@ def test_duplicate_prevention_reversal_cancellation_and_isolation(test_ctx):
 
 def test_concurrent_payments_consistency(tmp_path):
     db_file = tmp_path / "conc.db"
+    plat_file = tmp_path / "conc_platform.db"
     engine = create_engine(
         f"sqlite:///{db_file}",
         connect_args={"check_same_thread": False, "timeout": 30},
     )
+    platform_engine = create_engine(
+        f"sqlite:///{plat_file}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        execution_options={"schema_translate_map": {"platform": None}},
+    )
     TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    PlatformTestingSessionLocal = sessionmaker(bind=platform_engine, autoflush=False, autocommit=False)
     Base.metadata.create_all(bind=engine)
+    PlatformBase.metadata.create_all(bind=platform_engine)
+
+    sent_emails: list[dict] = []
+    set_test_mail_hook(lambda to, subj, html, txt: sent_emails.append({"to": to, "subject": subj, "html": html, "text": txt}))
 
     def override_get_db():
         db = TestingSessionLocal()
@@ -399,8 +454,17 @@ def test_concurrent_payments_consistency(tmp_path):
         finally:
             db.close()
 
+    def override_get_platform_db():
+        db = PlatformTestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_platform_db] = override_get_platform_db
     client = TestClient(app)
+    client._sent_emails = sent_emails  # type: ignore[attr-defined]
     try:
         h = _setup_business(client, "conc@jk.com", "Conc Biz")
         c = _create_customer(client, h, "Conc Customer")
@@ -434,8 +498,10 @@ def test_concurrent_payments_consistency(tmp_path):
         # Exactly the final payment clears the 5000 balance to 0 -> exactly one BR!
         assert vtypes.count("BR") == 1
     finally:
+        set_test_mail_hook(None)
         app.dependency_overrides.clear()
         engine.dispose()
+        platform_engine.dispose()
 
 
 def test_template_pdf_populates_tax_structure(test_ctx):
@@ -1118,8 +1184,98 @@ def test_settings_security_audit_backup_restore_and_csv(test_ctx):
     assert logs["total"] >= 2
     assert any(row["action"] == "DATA_BACKUP_CREATED" for row in logs["items"])
 
-    # Security overview & logout-all invalidates token immediately
+    # Security overview, backups list, integrity check & logout-all
+    backups = client.get("/api/settings/data/backups", headers=h).json()
+    assert len(backups) >= 1
+    dl = client.get(f"/api/settings/data/backups/{backups[0]['id']}/download", headers=h)
+    assert dl.status_code == 200
+
+    integrity = client.post("/api/settings/data/verify-integrity", headers=h).json()
+    assert integrity["healthy"] is True
+
+    # Theme-only appearance endpoint
+    th = client.put("/api/settings/appearance", headers=h, json={"theme_mode": "dark"})
+    assert th.status_code == 200 and th.json()["theme_mode"] == "dark"
+
     sec_info = client.get("/api/settings/security", headers=h).json()
     assert sec_info["token_version"] == 1
     assert client.post("/api/auth/logout-all", headers=h).status_code == 200
     assert client.get("/api/settings/all", headers=h).status_code == 401
+
+
+def test_dual_db_password_reset_lockouts_feedback_and_delete_account(test_ctx):
+    client, _ = test_ctx
+    email = "authcheck@jk.com"
+    h = _setup_business(client, email, "DualDB Biz")
+
+    # Developer DB contains registered user & business cleanly separated from User DB
+    plat_db = client._platform_db_factory()  # type: ignore[attr-defined]
+    assert plat_db.query(PlatformRegisteredUser).filter_by(email=email).first() is not None
+    assert plat_db.query(PlatformRegisteredBusiness).filter_by(owner_email=email).first() is not None
+
+    # Unregistered email rejected for password reset (404)
+    unreg = client.post("/api/auth/password-reset/request", json={"email": "nobody@jk.com"})
+    assert unreg.status_code == 404
+
+    # Requesting password reset link twice generates DIFFERENT unique links
+    assert client.post("/api/auth/password-reset/request", json={"email": email}).status_code == 200
+    assert client.post("/api/settings/security/request-password-reset", headers=h).status_code == 200
+    reset_mails = [m for m in client._sent_emails if m["to"] == email and "reset-password?token=" in m["text"]]  # type: ignore[attr-defined]
+    assert len(reset_mails) >= 2
+    t1 = re.search(r"token=([^\s]+)", reset_mails[-2]["text"]).group(1)
+    t2 = re.search(r"token=([^\s]+)", reset_mails[-1]["text"]).group(1)
+    assert t1 != t2
+
+    # Validating token works, expired token fails, confirming t2 resets password & invalidates reuse
+    assert client.get(f"/api/auth/password-reset/validate?token={t2}").status_code == 200
+    assert client.post("/api/auth/password-reset/confirm", json={"token": t2, "new_password": "ResetPass456!"}).status_code == 200
+    assert client.get("/api/settings/all", headers=h).status_code == 401  # old JWT invalidated
+    assert client.get(f"/api/auth/password-reset/validate?token={t2}").status_code == 400  # single-use token
+
+    # Verify 30-min expiry rejection on t1 by pushing expires_at to the past
+    for row in plat_db.query(PasswordResetToken).all():
+        row.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=31)
+    plat_db.commit()
+    assert client.post("/api/auth/password-reset/confirm", json={"token": t1, "new_password": "ShouldFail99"}).status_code == 400
+    plat_db.close()
+
+    # Sign in with new password works
+    tok_new = client.post("/api/auth/login", data={"username": email, "password": "ResetPass456!"}).json()["access_token"]
+    h_new = {"Authorization": f"Bearer {tok_new}"}
+
+    # Feedback saved to Developer DB
+    fb = client.post(
+        "/api/settings/feedback",
+        headers=h_new,
+        json={"category": "Feature Request", "rating": 5, "subject": "Great ledger", "message": "Very helpful workflow."},
+    )
+    assert fb.status_code == 200
+    assert len(client.get("/api/settings/feedback", headers=h_new).json()) == 1
+
+    # 5 wrong password attempts send alert email; >10 attempts block for 1 hour + send lock email
+    for attempt in range(1, 12):
+        # Clear per-IP rate limiter so test exercises exact DB 5 and >10 failure rules
+        clear_failed_logins(f"testclient:{email}")
+        r = client.post("/api/auth/login", data={"username": email, "password": "WrongPassword!"})
+        if attempt <= 10:
+            assert r.status_code == 401
+        else:
+            assert r.status_code == 429
+
+    sec_mails = [m for m in client._sent_emails if m["to"] == email]  # type: ignore[attr-defined]
+    assert any("5 consecutive wrong password attempts" in m["text"] for m in sec_mails)
+    assert any("blocked for 1 hour" in m["text"] for m in sec_mails)
+
+    # Even with the right password while 1-hour lock is active, login stays blocked (429)
+    assert client.post("/api/auth/login", data={"username": email, "password": "ResetPass456!"}).status_code == 429
+
+    # Secure account deletion archives backup, disables login, and updates Developer DB
+    bad_del = client.post("/api/auth/delete-account", headers=h_new, json={"confirmation_text": "nope", "password": "ResetPass456!"})
+    assert bad_del.status_code == 422
+    ok_del = client.post(
+        "/api/auth/delete-account",
+        headers=h_new,
+        json={"confirmation_text": "DELETE MY ACCOUNT", "password": "ResetPass456!"},
+    )
+    assert ok_del.status_code == 200
+    assert client.get("/api/settings/all", headers=h_new).status_code == 401

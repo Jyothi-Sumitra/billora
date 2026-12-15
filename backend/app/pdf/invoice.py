@@ -123,6 +123,19 @@ from types import SimpleNamespace
 def _render_default(invoice: Invoice, business: Business) -> bytes:
     buf = BytesIO()
     s = business.settings
+    biz_snap = {}
+    raw_snap = getattr(invoice, "business_snapshot", None)
+    if raw_snap:
+        try:
+            biz_snap = json.loads(raw_snap) or {}
+        except Exception:
+            biz_snap = {}
+    b_name = biz_snap.get("name") or business.name
+    b_gstin = biz_snap.get("gstin") or business.gstin or "-"
+    b_state = biz_snap.get("state") or business.state
+    b_sc = biz_snap.get("state_code") or business.state_code
+    b_addr = biz_snap.get("address") or business.address
+
     doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=10 * mm, leftMargin=10 * mm, topMargin=9 * mm, bottomMargin=9 * mm)
     styles = getSampleStyleSheet()
     normal = ParagraphStyle("small", parent=styles["Normal"], fontSize=8, leading=10)
@@ -130,7 +143,7 @@ def _render_default(invoice: Invoice, business: Business) -> bytes:
     rcm_badge = " (Reverse Charge Applicable)" if (s and s.reverse_charge_applicable) else ""
     fmt_title = (s.gst_invoice_format.replace("_", " ") if (s and s.gst_invoice_format) else "TAX INVOICE")
     story = [
-        Paragraph(f"<b>{business.name}</b><br/>GSTIN: {business.gstin or '-'} | {business.state} ({business.state_code})<br/>{business.address}", normal),
+        Paragraph(f"<b>{b_name}</b><br/>GSTIN: {b_gstin} | {b_state} ({b_sc})<br/>{b_addr}", normal),
         Spacer(1, 3 * mm),
         Paragraph(f"<b>{fmt_title} [{(s.invoice_type if s else 'CREDIT')}]{rcm_badge}</b>", normal),
     ]
