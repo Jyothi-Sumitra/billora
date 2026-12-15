@@ -12,6 +12,14 @@ class InvoiceStatus(str, enum.Enum):
     CANCELLED = "cancelled"
 
 
+class UserRole(str, enum.Enum):
+    OWNER = "OWNER"
+    ADMIN = "ADMIN"
+    ACCOUNTANT = "ACCOUNTANT"
+    STAFF = "STAFF"
+    VIEWER = "VIEWER"
+
+
 class VoucherSeriesKind(str, enum.Enum):
     INVOICE = "INVOICE"
     BR = "BR"
@@ -67,8 +75,18 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     full_name: Mapped[str] = mapped_column(String(150))
+    business_id: Mapped[int | None] = mapped_column(ForeignKey("businesses.id"), index=True, nullable=True)
+    role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.OWNER)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    token_version: Mapped[int] = mapped_column(Integer, default=1)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    business: Mapped["Business|None"] = relationship(back_populates="owner", uselist=False)
+    business: Mapped["Business|None"] = relationship(
+        back_populates="owner",
+        uselist=False,
+        foreign_keys="Business.owner_id",
+    )
 
 
 class Business(Base):
@@ -84,7 +102,7 @@ class Business(Base):
     email: Mapped[str | None] = mapped_column(String(255))
     logo_path: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    owner = relationship("User", back_populates="business")
+    owner = relationship("User", back_populates="business", foreign_keys=[owner_id])
     settings = relationship("BusinessSettings", back_populates="business", uselist=False, cascade="all, delete-orphan")
     products = relationship("Product", back_populates="business")
     customers = relationship("Customer", back_populates="business")

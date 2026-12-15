@@ -1,13 +1,56 @@
 from datetime import date, datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from app.models import AdjustmentType, BalanceType, PaymentMode, PaymentStatus, SettlementStatus, VoucherSeriesKind
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from app.core.security import validate_password_strength
+from app.models import AdjustmentType, BalanceType, PaymentMode, PaymentStatus, SettlementStatus, UserRole, VoucherSeriesKind
 
 
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8)
     full_name: str = Field(min_length=1, max_length=150)
+
+    @field_validator("password")
+    @classmethod
+    def _strong_pw(cls, v: str) -> str:
+        return validate_password_strength(v)
+
+
+class UserCreateIn(BaseModel):
+    email: EmailStr
+    full_name: str = Field(min_length=1, max_length=150)
+    password: str = Field(min_length=8)
+    role: UserRole = UserRole.STAFF
+
+    @field_validator("password")
+    @classmethod
+    def _strong_pw(cls, v: str) -> str:
+        return validate_password_strength(v)
+
+
+class UserUpdateIn(BaseModel):
+    full_name: str | None = Field(default=None, min_length=1, max_length=150)
+    role: UserRole | None = None
+    active: bool | None = None
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8)
+
+    @field_validator("new_password")
+    @classmethod
+    def _strong_pw(cls, v: str) -> str:
+        return validate_password_strength(v)
+
+
+class UserResetPasswordIn(BaseModel):
+    new_password: str = Field(min_length=8)
+
+    @field_validator("new_password")
+    @classmethod
+    def _strong_pw(cls, v: str) -> str:
+        return validate_password_strength(v)
 
 
 class TokenOut(BaseModel):
@@ -154,6 +197,17 @@ class ORM(BaseModel):
 
 class ProductOut(ProductIn, ORM):
     id: int
+
+
+class UserOut(ORM):
+    id: int
+    email: EmailStr
+    full_name: str
+    business_id: int | None = None
+    role: UserRole
+    active: bool
+    created_at: datetime | None = None
+    last_login_at: datetime | None = None
 
 
 class CustomerOut(CustomerIn, ORM):

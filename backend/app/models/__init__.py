@@ -19,6 +19,7 @@ from .models import (
     SettlementStatus,
     TransactionEntryType,
     User,
+    UserRole,
     VoucherSeries,
     VoucherSeriesKind,
 )

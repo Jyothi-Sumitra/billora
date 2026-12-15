@@ -15,6 +15,7 @@ import {
   Plus,
   Receipt,
   Settings,
+  ShieldCheck,
   UserCheck,
   UserPlus,
   Users,
@@ -210,7 +211,11 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
                 <div className="profile-menu-head">
                   <strong>{business?.user?.full_name || 'Business Owner'}</strong>
                   <small>{business?.user?.email || ''}</small>
+                  {business?.user?.role && <small>Role: {business.user.role}</small>}
                 </div>
+                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/users'); }}>
+                  <ShieldCheck size={14} /> Users &amp; Security
+                </button>
                 <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings'); }}>
                   <Settings size={14} /> Voucher & Business Settings
                 </button>

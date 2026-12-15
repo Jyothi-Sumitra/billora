@@ -5,16 +5,23 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_business, current_user
+from app.api.deps import current_business, current_user, require_roles
 from app.core.config import get_settings
 from app.core.database import Base, engine, get_db
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import (
+    check_login_rate_limit,
+    clear_failed_logins,
+    create_access_token,
+    hash_password,
+    record_failed_login,
+    verify_password,
+)
 from app.models import (
     Business,
     BusinessSettings,
@@ -22,6 +29,7 @@ from app.models import (
     CustomerTransaction,
     FinancialAdjustment,
     Invoice,
+    InvoiceStatus,
     InvoiceTemplate,
     OpeningBalance,
     PaymentAllocation,
@@ -29,6 +37,7 @@ from app.models import (
     PaymentStatus,
     Product,
     User,
+    UserRole,
     VoucherSeries,
     VoucherSeriesKind,
 )
@@ -36,6 +45,7 @@ from app.pdf.invoice import render_invoice
 from app.pdf.statement import render_statement_csv, render_statement_pdf
 from app.schemas import (
     BusinessIn,
+    ChangePasswordIn,
     CustomerIn,
     CustomerOut,
     FinancialAdjustmentIn,
@@ -52,6 +62,10 @@ from app.schemas import (
     ProductOut,
     RegisterIn,
     TokenOut,
+    UserCreateIn,
+    UserOut,
+    UserResetPasswordIn,
+    UserUpdateIn,
     VoucherSeriesIn,
     VoucherSeriesOut,
 )
@@ -76,10 +90,31 @@ from app.services.payments import (
 )
 from app.services.vouchers import configure_voucher_series
 
+def _ensure_postgres_user_columns() -> None:
+    if engine.dialect.name != "postgresql":
+        return
+    stmts = [
+        "DO $$ BEGIN CREATE TYPE userrole AS ENUM ('OWNER', 'ADMIN', 'ACCOUNTANT', 'STAFF', 'VIEWER'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES businesses(id);",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS role userrole NOT NULL DEFAULT 'OWNER';",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id);",
+        "CREATE INDEX IF NOT EXISTS ix_users_business_id ON users (business_id);",
+        "ALTER TABLE invoice_templates ADD COLUMN IF NOT EXISTS template_bytes BYTEA;",
+        "UPDATE users u SET business_id = b.id, role = 'OWNER' FROM businesses b WHERE b.owner_id = u.id AND u.business_id IS NULL;",
+    ]
+    with engine.begin() as conn:
+        for sql in stmts:
+            conn.execute(text(sql))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
         Base.metadata.create_all(bind=engine)
+        _ensure_postgres_user_columns()
     except Exception:
         pass
     yield
@@ -105,24 +140,58 @@ def health():
 def register(data: RegisterIn, db: Session = Depends(get_db)):
     if db.query(User).filter_by(email=data.email.lower()).first():
         raise HTTPException(409, "Email already registered")
-    u = User(email=data.email.lower(), full_name=data.full_name, password_hash=hash_password(data.password))
+    u = User(
+        email=data.email.lower(),
+        full_name=data.full_name.strip(),
+        password_hash=hash_password(data.password),
+        role=UserRole.OWNER,
+        active=True,
+        token_version=1,
+    )
     db.add(u)
     db.commit()
     db.refresh(u)
-    return TokenOut(access_token=create_access_token(str(u.id)))
+    return TokenOut(access_token=create_access_token(str(u.id), u.token_version, u.role.value))
 
 
 @app.post("/api/auth/login", response_model=TokenOut)
-def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    u = db.query(User).filter_by(email=form.username.lower()).first()
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    email = form.username.lower().strip()
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}:{email}"
+    check_login_rate_limit(rate_key)
+
+    u = db.query(User).filter_by(email=email).first()
     if not u or not verify_password(form.password, u.password_hash):
+        record_failed_login(rate_key)
         raise HTTPException(401, "Incorrect email or password", headers={"WWW-Authenticate": "Bearer"})
-    return TokenOut(access_token=create_access_token(str(u.id)))
+    if not u.active:
+        raise HTTPException(403, "User account has been deactivated. Contact your business administrator.")
+
+    clear_failed_logins(rate_key)
+    u.last_login_at = datetime.now(timezone.utc)
+    db.commit()
+    return TokenOut(access_token=create_access_token(str(u.id), u.token_version, u.role.value))
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+def auth_me(user: User = Depends(current_user)):
+    return user
+
+
+@app.post("/api/auth/change-password", response_model=TokenOut)
+def change_password(data: ChangePasswordIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not verify_password(data.current_password, user.password_hash):
+        raise HTTPException(400, "Current password is incorrect")
+    user.password_hash = hash_password(data.new_password)
+    user.token_version += 1
+    db.commit()
+    return TokenOut(access_token=create_access_token(str(user.id), user.token_version, user.role.value))
 
 
 @app.post("/api/business")
 def create_business(data: BusinessIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if db.query(Business).filter_by(owner_id=user.id).first():
+    if db.query(Business).filter_by(owner_id=user.id).first() or user.business_id:
         raise HTTPException(409, "Business already configured")
     b = Business(
         owner_id=user.id,
@@ -142,6 +211,8 @@ def create_business(data: BusinessIn, user: User = Depends(current_user), db: Se
     )
     db.add(b)
     db.flush()
+    user.business_id = b.id
+    user.role = UserRole.OWNER
     fy = date_to_fy_short(date.today())
     prefix = (data.invoice_prefix or "GST").strip().upper()
     db.add(
@@ -181,6 +252,7 @@ def get_business(user: User = Depends(current_user), b: Business = Depends(curre
             "id": user.id,
             "full_name": user.full_name,
             "email": user.email,
+            "role": user.role.value,
         },
         "settings": {
             "bank_name": s.bank_name if s else None,
@@ -193,6 +265,124 @@ def get_business(user: User = Depends(current_user), b: Business = Depends(curre
             "voucher_padding": s.voucher_padding if s else 0,
         },
     }
+
+
+def _assert_user_manage_allowed(actor: User, target: User, new_role: UserRole | None = None, new_active: bool | None = None) -> None:
+    if target.role == UserRole.OWNER:
+        if new_role is not None and new_role != UserRole.OWNER:
+            raise HTTPException(403, "Cannot change the OWNER role")
+        if new_active is False:
+            raise HTTPException(403, "Cannot deactivate the OWNER account")
+        if actor.id != target.id:
+            raise HTTPException(403, "Only the OWNER can manage the OWNER account")
+    if new_role == UserRole.OWNER and target.role != UserRole.OWNER:
+        raise HTTPException(403, "Cannot promote a user to OWNER")
+    if actor.role == UserRole.ADMIN:
+        if target.role in (UserRole.OWNER, UserRole.ADMIN) and target.id != actor.id:
+            raise HTTPException(403, "ADMIN cannot modify OWNER or another ADMIN user")
+        if new_role == UserRole.ADMIN and target.role != UserRole.ADMIN:
+            raise HTTPException(403, "Only OWNER can assign the ADMIN role")
+
+
+@app.get("/api/users", response_model=list[UserOut])
+def list_users(
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    return (
+        db.query(User)
+        .filter(or_(User.business_id == b.id, User.id == b.owner_id))
+        .order_by(User.id.asc())
+        .all()
+    )
+
+
+@app.post("/api/users", response_model=UserOut)
+def create_user(
+    data: UserCreateIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    if data.role == UserRole.OWNER:
+        raise HTTPException(403, "Cannot create another OWNER account")
+    if actor.role == UserRole.ADMIN and data.role == UserRole.ADMIN:
+        raise HTTPException(403, "Only OWNER can create ADMIN accounts")
+    email = data.email.strip().lower()
+    if db.query(User).filter(func.lower(User.email) == email).first():
+        raise HTTPException(409, "Email already registered")
+    u = User(
+        email=email,
+        full_name=data.full_name.strip(),
+        password_hash=hash_password(data.password),
+        business_id=b.id,
+        role=data.role,
+        active=True,
+        token_version=1,
+        created_by=actor.id,
+    )
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+@app.put("/api/users/{user_id}", response_model=UserOut)
+def update_user(
+    user_id: int,
+    data: UserUpdateIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    target = (
+        db.query(User)
+        .filter(User.id == user_id, or_(User.business_id == b.id, User.id == b.owner_id))
+        .first()
+    )
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == actor.id and data.active is False:
+        raise HTTPException(400, "Cannot deactivate your own account")
+    _assert_user_manage_allowed(actor, target, new_role=data.role, new_active=data.active)
+
+    invalidate_tokens = False
+    if data.full_name is not None:
+        target.full_name = data.full_name.strip()
+    if data.role is not None and data.role != target.role:
+        target.role = data.role
+        invalidate_tokens = True
+    if data.active is not None and data.active != target.active:
+        target.active = data.active
+        invalidate_tokens = True
+    if invalidate_tokens:
+        target.token_version += 1
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def reset_user_password(
+    user_id: int,
+    data: UserResetPasswordIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    target = (
+        db.query(User)
+        .filter(User.id == user_id, or_(User.business_id == b.id, User.id == b.owner_id))
+        .first()
+    )
+    if not target:
+        raise HTTPException(404, "User not found")
+    _assert_user_manage_allowed(actor, target)
+    target.password_hash = hash_password(data.new_password)
+    target.token_version += 1
+    db.commit()
+    return {"updated": True, "id": target.id}
 
 
 @app.get("/api/dashboard")
@@ -234,7 +424,12 @@ def list_voucher_series(b: Business = Depends(current_business), db: Session = D
 
 
 @app.post("/api/voucher-series", response_model=VoucherSeriesOut)
-def upsert_voucher_series(data: VoucherSeriesIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def upsert_voucher_series(
+    data: VoucherSeriesIn,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     return configure_voucher_series(
         db=db,
         business=b,
@@ -254,7 +449,12 @@ def get_template(b: Business = Depends(current_business), db: Session = Depends(
 
 
 @app.post("/api/business/template")
-async def upload_template(file: UploadFile = File(...), b: Business = Depends(current_business), db: Session = Depends(get_db)):
+async def upload_template(
+    file: UploadFile = File(...),
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     if file.content_type != "application/pdf" or not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(422, "Upload a PDF invoice template")
     content = await file.read()
@@ -293,7 +493,12 @@ def products(q: str = "", b: Business = Depends(current_business), db: Session =
 
 
 @app.post("/api/products", response_model=ProductOut)
-def add_product(data: ProductIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def add_product(
+    data: ProductIn,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     p = Product(business_id=b.id, **data.model_dump())
     db.add(p)
     db.commit()
@@ -302,7 +507,13 @@ def add_product(data: ProductIn, b: Business = Depends(current_business), db: Se
 
 
 @app.put("/api/products/{product_id}", response_model=ProductOut)
-def update_product(product_id: int, data: ProductIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def update_product(
+    product_id: int,
+    data: ProductIn,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     p = db.query(Product).filter_by(id=product_id, business_id=b.id).first()
     if not p:
         raise HTTPException(404, "Product not found")
@@ -359,7 +570,12 @@ def customers(
 
 
 @app.post("/api/customers", response_model=CustomerOut)
-def add_customer(data: CustomerIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def add_customer(
+    data: CustomerIn,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     payload = data.model_dump()
     if not (payload.get("area") or "").strip():
         payload["area"] = _infer_area_from_address(payload.get("billing_address"), payload.get("state"))
@@ -371,7 +587,13 @@ def add_customer(data: CustomerIn, b: Business = Depends(current_business), db: 
 
 
 @app.put("/api/customers/{customer_id}", response_model=CustomerOut)
-def update_customer(customer_id: int, data: CustomerIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def update_customer(
+    customer_id: int,
+    data: CustomerIn,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -387,7 +609,12 @@ def update_customer(customer_id: int, data: CustomerIn, b: Business = Depends(cu
 
 
 @app.post("/api/customers/{customer_id}/deactivate", response_model=CustomerOut)
-def deactivate_customer(customer_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def deactivate_customer(
+    customer_id: int,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -399,7 +626,12 @@ def deactivate_customer(customer_id: int, b: Business = Depends(current_business
 
 
 @app.post("/api/customers/{customer_id}/activate", response_model=CustomerOut)
-def activate_customer(customer_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def activate_customer(
+    customer_id: int,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -411,7 +643,12 @@ def activate_customer(customer_id: int, b: Business = Depends(current_business),
 
 
 @app.delete("/api/customers/{customer_id}")
-def delete_customer(customer_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def delete_customer(
+    customer_id: int,
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -438,7 +675,7 @@ def delete_customer(customer_id: int, b: Business = Depends(current_business), d
 def set_opening_balance(
     customer_id: int,
     data: OpeningBalanceIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -458,7 +695,7 @@ def set_opening_balance(
 def add_adjustment(
     customer_id: int,
     data: FinancialAdjustmentIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -595,7 +832,7 @@ def customer_outstanding_invoices(customer_id: int, b: Business = Depends(curren
 @app.post("/api/invoices")
 def create_invoice(
     data: InvoiceIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -605,7 +842,7 @@ def create_invoice(
 @app.post("/api/invoices/{invoice_id}/issue")
 def issue_invoice(
     invoice_id: int,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -624,7 +861,7 @@ def issue_invoice(
 def cancel_issued_invoice(
     invoice_id: int,
     data: InvoiceCancelIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -633,8 +870,31 @@ def cancel_issued_invoice(
 
 
 @app.get("/api/invoices")
-def invoices(b: Business = Depends(current_business), db: Session = Depends(get_db)):
-    rows = db.query(Invoice).filter_by(business_id=b.id).order_by(Invoice.id.desc()).all()
+def invoices(
+    payment_status: str = "ALL",
+    customer_id: int | None = None,
+    issue_date: date | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    financial_year: str | None = None,
+    q: str = "",
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    iq = db.query(Invoice).filter_by(business_id=b.id)
+    if customer_id is not None:
+        iq = iq.filter(Invoice.customer_id == customer_id)
+    if issue_date is not None:
+        iq = iq.filter(Invoice.issue_date == issue_date)
+    else:
+        if from_date is not None:
+            iq = iq.filter(Invoice.issue_date >= from_date)
+        if to_date is not None:
+            iq = iq.filter(Invoice.issue_date <= to_date)
+    if financial_year and financial_year.upper() != "ALL":
+        iq = iq.filter(Invoice.financial_year == financial_year)
+
+    rows = iq.order_by(Invoice.issue_date.desc(), Invoice.id.desc()).all()
     inv_ids = [x.id for x in rows]
     paid_map: dict[int, Decimal] = {}
     if inv_ids:
@@ -647,22 +907,62 @@ def invoices(b: Business = Depends(current_business), db: Session = Depends(get_
         )
         paid_map = {iid: money(Decimal(str(amt))) for iid, amt in paid_rows}
     cust_names = {c.id: c.company_name for c in db.query(Customer).filter_by(business_id=b.id).all()}
-    return [
-        {
-            "id": x.id,
-            "customer_id": x.customer_id,
-            "customer_name": cust_names.get(x.customer_id or 0, "-"),
-            "number": x.number,
-            "financial_year": x.financial_year,
-            "voucher_type": x.voucher_type,
-            "date": x.issue_date,
-            "status": x.status,
-            "total": x.grand_total,
-            "paid_amount": paid_map.get(x.id, Decimal("0.00")),
-            "remaining_balance": money(money(x.grand_total) - paid_map.get(x.id, Decimal("0.00"))),
-        }
-        for x in rows
-    ]
+
+    status_filter = (payment_status or "ALL").strip().upper()
+    query_text = q.strip().lower()
+    result = []
+    for x in rows:
+        total = money(x.grand_total)
+        paid = paid_map.get(x.id, Decimal("0.00"))
+        remaining = money(max(Decimal("0.00"), total - paid))
+        if x.status == InvoiceStatus.CANCELLED:
+            category = "CANCELLED"
+        elif x.status == InvoiceStatus.DRAFT:
+            category = "DRAFT"
+        elif remaining <= Decimal("0.00"):
+            category = "PAID"
+        elif paid > Decimal("0.00"):
+            category = "PARTIAL"
+        else:
+            category = "UNPAID"
+
+        if status_filter == "PAID" and category != "PAID":
+            continue
+        if status_filter == "UNPAID" and category not in ("UNPAID", "PARTIAL"):
+            continue
+        if status_filter == "PARTIAL" and category != "PARTIAL":
+            continue
+        if status_filter == "CANCELLED" and category != "CANCELLED":
+            continue
+        if status_filter == "DRAFT" and category != "DRAFT":
+            continue
+
+        cust_name = cust_names.get(x.customer_id or 0, "-")
+        if query_text:
+            haystack = " ".join(
+                [x.number or "", cust_name, x.voucher_type or "", x.financial_year or ""]
+            ).lower()
+            if query_text not in haystack:
+                continue
+
+        result.append(
+            {
+                "id": x.id,
+                "customer_id": x.customer_id,
+                "customer_name": cust_name,
+                "number": x.number,
+                "financial_year": x.financial_year,
+                "voucher_type": x.voucher_type,
+                "date": x.issue_date,
+                "status": x.status,
+                "payment_category": category,
+                "is_paid": category == "PAID",
+                "total": total,
+                "paid_amount": paid,
+                "remaining_balance": remaining,
+            }
+        )
+    return result
 
 
 @app.get("/api/invoices/{invoice_id}")
@@ -736,7 +1036,7 @@ def preview_payment(data: PaymentPreviewIn, b: Business = Depends(current_busine
 @app.post("/api/payments", response_model=PaymentReceiptOut)
 def create_payment(
     data: PaymentIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -747,7 +1047,7 @@ def create_payment(
 def edit_payment(
     payment_id: int,
     data: PaymentUpdateIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -829,7 +1129,7 @@ def get_payment_detail(payment_id: int, b: Business = Depends(current_business),
 def reverse_payment_endpoint(
     payment_id: int,
     data: PaymentReverseIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):

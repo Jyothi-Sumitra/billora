@@ -1,13 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, BarChart3, FileText, LayoutDashboard, LogOut, Plus, Receipt, Settings, Users, Package, History as HistoryIcon, Upload } from 'lucide-react';
+import { BookOpen, BarChart3, LayoutDashboard, LogOut, Plus, Receipt, Settings, ShieldCheck, Users, Package, History as HistoryIcon, Upload } from 'lucide-react';
 import './styles.css';
 import { API, api, authHeaders, openAuthBlob } from './services/api';
 import { Customer, Product } from './types';
 import { DashboardPage } from './pages/DashboardPage';
 import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
+import { InvoiceHistoryPage } from './pages/InvoiceHistoryPage';
 import { PaymentsPage } from './pages/PaymentsPage';
+import { UsersPage } from './pages/UsersPage';
 import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
@@ -25,7 +27,17 @@ document.addEventListener(
 function Shell({ children }: { children: React.ReactNode }) {
   const nav = useNavigate();
   const loc = useLocation();
+  const [role, setRole] = useState<string>('');
+  useEffect(() => {
+    if (!localStorage.getItem('token')) return;
+    api<{ role?: string }>('/api/auth/me')
+      .then((u) => {
+        if (u?.role) setRole(u.role);
+      })
+      .catch(() => {});
+  }, []);
   const cls = (path: string) => (loc.pathname.startsWith(path) ? 'active-nav' : '');
+  const canManageUsers = role === 'OWNER' || role === 'ADMIN';
   return (
     <div className="app">
       <aside className="no-print">
@@ -40,6 +52,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments & Vouchers</Link>
         <Link className={cls('/products')} to="/products"><Package size={16} /> Products</Link>
         <Link className={cls('/reports')} to="/reports"><BarChart3 size={16} /> Reports</Link>
+        <Link className={cls('/users')} to="/users"><ShieldCheck size={16} /> {canManageUsers ? 'Users & Access' : 'Account Security'}</Link>
         <Link className={cls('/settings')} to="/settings"><Settings size={16} /> Settings</Link>
         <Link className={cls('/template')} to="/template"><Upload size={16} /> Invoice Template</Link>
         <button onClick={() => { localStorage.clear(); nav('/login'); }}>
@@ -125,7 +138,7 @@ function Register() {
         {error && <div className="error">{error}</div>}
         <label>Your name<input required value={form.full_name} onChange={(e) => set('full_name', e.target.value)} /></label>
         <label>Email<input required type="email" value={form.email} onChange={(e) => set('email', e.target.value)} /></label>
-        <label>Password<input required type="password" minLength={8} value={form.password} onChange={(e) => set('password', e.target.value)} /></label>
+        <label>Password<input required type="password" minLength={8} placeholder="Min 8 chars (A-Z, a-z, 0-9)" value={form.password} onChange={(e) => set('password', e.target.value)} /></label>
         <label>Business name<input required value={form.name} onChange={(e) => set('name', e.target.value)} /></label>
         <label>Business address<textarea required value={form.address} onChange={(e) => set('address', e.target.value)} /></label>
         <div className="item">
@@ -553,76 +566,6 @@ function Template() {
   );
 }
 
-function History() {
-  const [items, setItems] = useState<any[]>([]);
-  const [msg, setMsg] = useState('');
-  const load = () => api('/api/invoices').then(setItems).catch(() => {});
-  useEffect(() => { void load(); }, []);
-
-  const cancelInv = async (x: any) => {
-    const reason = window.prompt(`Enter cancellation reason for invoice ${x.number}:`);
-    if (!reason) return;
-    try {
-      await api(`/api/invoices/${x.id}/cancel`, { method: 'POST', body: JSON.stringify({ reason }) });
-      setMsg(`Invoice ${x.number} cancelled and reversal entry posted.`);
-      void load();
-    } catch (e) {
-      setMsg((e as Error).message);
-    }
-  };
-
-  return (
-    <Shell>
-      <header>
-        <div>
-          <h1>Invoice history</h1>
-          <p>All issued invoices across financial years with payment allocation status.</p>
-        </div>
-      </header>
-      {msg && <p className="notice">{msg}</p>}
-      <div className="card">
-        <table>
-          <thead>
-            <tr>
-              <th>Number</th>
-              <th>Customer</th>
-              <th>FY</th>
-              <th>Date</th>
-              <th>Status</th>
-              <th className="num">Total</th>
-              <th className="num">Paid</th>
-              <th className="num">Remaining</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((x) => (
-              <tr key={x.id}>
-                <td><strong>{x.number || 'Draft'}</strong></td>
-                <td>{x.customer_name}</td>
-                <td>{x.financial_year || '-'}</td>
-                <td>{x.date}</td>
-                <td><span className={`badge ${x.status === 'cancelled' ? 'badge-muted' : 'badge-invoice'}`}>{x.status}</span></td>
-                <td className="num">₹ {x.total}</td>
-                <td className="num">₹ {x.paid_amount}</td>
-                <td className="num">₹ {x.remaining_balance}</td>
-                <td>
-                  <div className="row-gap">
-                    <button className="secondary" onClick={() => openAuthBlob(`/api/invoices/${x.id}/pdf`)}>Preview PDF</button>
-                    {x.status === 'issued' && Number(x.paid_amount) === 0 && (
-                      <button className="plain" onClick={() => cancelInv(x)}>Cancel</button>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </Shell>
-  );
-}
-
 function App() {
   const hasToken = Boolean(localStorage.getItem('token'));
   return (
@@ -637,9 +580,10 @@ function App() {
       <Route path="/payments" element={<PaymentsPage Shell={Shell} />} />
       <Route path="/products" element={<Catalogue kind="products" />} />
       <Route path="/customers" element={<Catalogue kind="customers" />} />
+      <Route path="/users" element={<UsersPage Shell={Shell} />} />
       <Route path="/settings" element={<VoucherSettingsPage Shell={Shell} />} />
       <Route path="/template" element={<Template />} />
-      <Route path="/invoices" element={<History />} />
+      <Route path="/invoices" element={<InvoiceHistoryPage Shell={Shell} />} />
       <Route path="*" element={hasToken ? <DashboardPage Shell={Shell} /> : <Login />} />
     </Routes>
   );

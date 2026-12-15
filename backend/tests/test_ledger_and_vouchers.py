@@ -725,3 +725,154 @@ def test_dashboard_calculations_reconciliation_and_isolation(test_ctx):
     assert dash2["overview"]["total_invoiced"] == "0.00"
     assert dash2["overview"]["current_outstanding"] == "0.00"
     assert dash2["outstanding_accounts"] == []
+
+
+def test_categorized_invoice_history_filters(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "cathist@jk.com", "CatHist Biz")
+    c1 = _create_customer(client, h, "Alpha Traders", area="VIJAYAWADA")
+    c2 = _create_customer(client, h, "Beta Medicals", area="GUNTUR")
+    p = _create_product(client, h, "Surgical Kit", "1000.00", "0")
+
+    inv_paid = _issue_invoice(client, h, c1["id"], p["id"], "2", "1000.00", "2026-12-01")      # 2000 paid
+    inv_partial = _issue_invoice(client, h, c1["id"], p["id"], "3", "1000.00", "2026-12-05")   # 3000 partial
+    inv_unpaid = _issue_invoice(client, h, c2["id"], p["id"], "4", "1000.00", "2026-12-05")    # 4000 unpaid
+
+    client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": c1["id"],
+            "receipt_date": "2026-12-06",
+            "amount": "2500.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+            "allocations": [
+                {"invoice_id": inv_paid["id"], "amount": "2000.00"},
+                {"invoice_id": inv_partial["id"], "amount": "500.00"},
+            ],
+        },
+    )
+
+    paid_rows = client.get("/api/invoices?payment_status=PAID", headers=h).json()
+    assert [r["id"] for r in paid_rows] == [inv_paid["id"]]
+    assert paid_rows[0]["payment_category"] == "PAID"
+    assert paid_rows[0]["is_paid"] is True
+
+    unpaid_rows = client.get("/api/invoices?payment_status=UNPAID", headers=h).json()
+    assert {r["id"] for r in unpaid_rows} == {inv_partial["id"], inv_unpaid["id"]}
+
+    partial_rows = client.get("/api/invoices?payment_status=PARTIAL", headers=h).json()
+    assert [r["id"] for r in partial_rows] == [inv_partial["id"]]
+
+    party_rows = client.get(f"/api/invoices?customer_id={c1['id']}", headers=h).json()
+    assert {r["id"] for r in party_rows} == {inv_paid["id"], inv_partial["id"]}
+
+    day_rows = client.get("/api/invoices?issue_date=2026-12-05", headers=h).json()
+    assert {r["id"] for r in day_rows} == {inv_partial["id"], inv_unpaid["id"]}
+
+    search_rows = client.get("/api/invoices?q=Beta", headers=h).json()
+    assert [r["id"] for r in search_rows] == [inv_unpaid["id"]]
+
+
+def test_user_management_auth_and_rbac(test_ctx):
+    client, _ = test_ctx
+    h_owner = _setup_business(client, "owner1@jk.com", "RBAC Biz 1")
+    h_other_owner = _setup_business(client, "owner2@jk.com", "RBAC Biz 2")
+
+    # Weak password rejected on user creation
+    weak = client.post(
+        "/api/users",
+        headers=h_owner,
+        json={"email": "weak@jk.com", "full_name": "Weak", "password": "abc", "role": "STAFF"},
+    )
+    assert weak.status_code == 422
+
+    # Cannot create another OWNER
+    second_owner = client.post(
+        "/api/users",
+        headers=h_owner,
+        json={"email": "owner_dup@jk.com", "full_name": "Dup", "password": "Password123!", "role": "OWNER"},
+    )
+    assert second_owner.status_code == 403
+
+    # Owner creates STAFF and VIEWER in DB
+    r_staff = client.post(
+        "/api/users",
+        headers=h_owner,
+        json={"email": "staff1@jk.com", "full_name": "Staff One", "password": "StaffPass123", "role": "STAFF"},
+    )
+    assert r_staff.status_code == 200, r_staff.text
+    staff_id = r_staff.json()["id"]
+
+    r_viewer = client.post(
+        "/api/users",
+        headers=h_owner,
+        json={"email": "viewer1@jk.com", "full_name": "Viewer One", "password": "ViewerPass123", "role": "VIEWER"},
+    )
+    assert r_viewer.status_code == 200, r_viewer.text
+    viewer_id = r_viewer.json()["id"]
+
+    users_list = client.get("/api/users", headers=h_owner).json()
+    assert {u["email"] for u in users_list} == {"owner1@jk.com", "staff1@jk.com", "viewer1@jk.com"}
+
+    # Login as STAFF -> allowed to create customer, blocked (403) from payments & user management
+    tok_staff = client.post(
+        "/api/auth/login",
+        data={"username": "staff1@jk.com", "password": "StaffPass123"},
+    ).json()["access_token"]
+    h_staff = {"Authorization": f"Bearer {tok_staff}"}
+    assert client.get("/api/auth/me", headers=h_staff).json()["role"] == "STAFF"
+    c_staff = client.post(
+        "/api/customers",
+        headers=h_staff,
+        json={"company_name": "Staff Cust", "billing_address": "MG Road", "state": "AP", "state_code": "37"},
+    )
+    assert c_staff.status_code == 200
+    assert client.get("/api/users", headers=h_staff).status_code == 403
+    assert client.post(
+        "/api/voucher-series",
+        headers=h_staff,
+        json={"series_kind": "INVOICE", "prefix": "X", "financial_year": "26-27", "starting_number": 1, "padding": 0, "active": True},
+    ).status_code == 403
+
+    # Login as VIEWER -> read allowed, writes blocked (403)
+    tok_viewer = client.post(
+        "/api/auth/login",
+        data={"username": "viewer1@jk.com", "password": "ViewerPass123"},
+    ).json()["access_token"]
+    h_viewer = {"Authorization": f"Bearer {tok_viewer}"}
+    assert client.get("/api/invoices", headers=h_viewer).status_code == 200
+    assert client.post(
+        "/api/customers",
+        headers=h_viewer,
+        json={"company_name": "Blocked", "billing_address": "Road", "state": "AP", "state_code": "37"},
+    ).status_code == 403
+
+    # Cross-business isolation: owner2 cannot see or modify owner1's staff
+    biz2_users = client.get("/api/users", headers=h_other_owner).json()
+    assert all(u["email"] != "staff1@jk.com" for u in biz2_users)
+    assert client.put(
+        f"/api/users/{staff_id}",
+        headers=h_other_owner,
+        json={"active": False},
+    ).status_code == 404
+
+    # Deactivating viewer immediately invalidates existing JWT & prevents login
+    assert client.put(f"/api/users/{viewer_id}", headers=h_owner, json={"active": False}).status_code == 200
+    assert client.get("/api/invoices", headers=h_viewer).status_code == 401
+    assert client.post(
+        "/api/auth/login",
+        data={"username": "viewer1@jk.com", "password": "ViewerPass123"},
+    ).status_code == 403
+
+    # Changing own password rotates token_version cleanly
+    cp = client.post(
+        "/api/auth/change-password",
+        headers=h_staff,
+        json={"current_password": "StaffPass123", "new_password": "StaffNewPass456"},
+    )
+    assert cp.status_code == 200
+    new_tok_staff = cp.json()["access_token"]
+    assert client.get("/api/auth/me", headers=h_staff).status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_tok_staff}"}).status_code == 200
