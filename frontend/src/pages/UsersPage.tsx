@@ -23,7 +23,13 @@ const ROLE_LABELS: Record<UserRoleType, string> = {
   VIEWER: 'Viewer (Read-Only Access)',
 };
 
-export function UsersPage({ Shell }: { Shell: React.ComponentType<{ children: React.ReactNode }> }) {
+export function UsersPage({
+  Shell,
+  embedded = false,
+}: {
+  Shell: React.ComponentType<{ children: React.ReactNode }>;
+  embedded?: boolean;
+}) {
   const [me, setMe] = useState<UserRecord | null>(null);
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [msg, setMsg] = useState('');
@@ -161,20 +167,22 @@ export function UsersPage({ Shell }: { Shell: React.ComponentType<{ children: Re
     return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('en-IN');
   };
 
-  return (
-    <Shell>
-      <header>
-        <div>
-          <h1>Users &amp; Access Control</h1>
-          <p>Manage team accounts in PostgreSQL with role-based permissions and session security.</p>
-        </div>
-        {me && (
-          <div className="dash-meta-pill">
-            <span>Signed In As</span>
-            <strong>{me.full_name} ({me.role})</strong>
+  const body = (
+    <>
+      {!embedded && (
+        <header>
+          <div>
+            <h1>Users &amp; Access Control</h1>
+            <p>Manage team accounts in PostgreSQL with role-based permissions and session security.</p>
           </div>
-        )}
-      </header>
+          {me && (
+            <div className="dash-meta-pill">
+              <span>Signed In As</span>
+              <strong>{me.full_name} ({me.role})</strong>
+            </div>
+          )}
+        </header>
+      )}
 
       {msg && <p className="notice">{msg}</p>}
       {err && <p className="error">{err}</p>}
@@ -394,6 +402,8 @@ export function UsersPage({ Shell }: { Shell: React.ComponentType<{ children: Re
           </div>
         </div>
       )}
-    </Shell>
+    </>
   );
+
+  return embedded ? body : <Shell>{body}</Shell>;
 }

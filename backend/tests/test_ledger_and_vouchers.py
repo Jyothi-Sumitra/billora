@@ -876,3 +876,250 @@ def test_user_management_auth_and_rbac(test_ctx):
     new_tok_staff = cp.json()["access_token"]
     assert client.get("/api/auth/me", headers=h_staff).status_code == 401
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_tok_staff}"}).status_code == 200
+
+
+def test_settings_profile_validation_assets_and_isolation(test_ctx):
+    client, _ = test_ctx
+    h1 = _setup_business(client, "setprof1@jk.com", "Profile Biz 1")
+    h2 = _setup_business(client, "setprof2@jk.com", "Profile Biz 2")
+
+    # Invalid GSTIN rejected
+    bad = client.put(
+        "/api/settings/profile",
+        headers=h1,
+        json={
+            "name": "Profile Biz 1",
+            "gstin": "INVALID123",
+            "address": "MG Road",
+            "state": "Andhra Pradesh",
+            "state_code": "37",
+        },
+    )
+    assert bad.status_code == 422
+
+    # Valid profile with bank details saved
+    ok = client.put(
+        "/api/settings/profile",
+        headers=h1,
+        json={
+            "name": "JK Manufacturing Pvt Ltd",
+            "gstin": "37AVIPV0643F1ZF",
+            "business_type": "Manufacturing",
+            "address": "Plot 12, Autonagar",
+            "city": "Vijayawada",
+            "state": "Andhra Pradesh",
+            "state_code": "37",
+            "pincode": "520007",
+            "phone": "+91 9876543210",
+            "email": "billing@jkmfg.in",
+            "website": "https://jkmfg.in",
+            "bank_name": "SBI",
+            "account_number": "38231703395",
+            "account_holder_name": "JK Manufacturing",
+            "ifsc_code": "SBIN0001234",
+            "branch": "Autonagar",
+            "terms": "Subject to Vijayawada jurisdiction",
+        },
+    )
+    assert ok.status_code == 200, ok.text
+
+    # Upload & fetch logo and signature assets
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    assert client.post(
+        "/api/settings/logo",
+        headers=h1,
+        files={"file": ("logo.png", png_bytes, "image/png")},
+    ).status_code == 200
+    assert client.get("/api/settings/logo", headers=h1).status_code == 200
+    # Biz 2 cannot see Biz 1's logo
+    assert client.get("/api/settings/logo", headers=h2).status_code == 404
+
+    assert client.post(
+        "/api/settings/signature",
+        headers=h1,
+        files={"file": ("sig.png", png_bytes, "image/png")},
+    ).status_code == 200
+    assert client.get("/api/settings/signature", headers=h1).status_code == 200
+
+    # Create STAFF user and confirm sensitive bank account number is masked in GET /api/settings/all
+    client.post(
+        "/api/users",
+        headers=h1,
+        json={"email": "staff_set@jk.com", "full_name": "Staff", "password": "StaffPass123", "role": "STAFF"},
+    )
+    tok_staff = client.post(
+        "/api/auth/login",
+        data={"username": "staff_set@jk.com", "password": "StaffPass123"},
+    ).json()["access_token"]
+    h_staff = {"Authorization": f"Bearer {tok_staff}"}
+    staff_view = client.get("/api/settings/all", headers=h_staff).json()
+    assert staff_view["profile"]["account_number"] == "*******3395"
+    # Staff cannot update business profile settings
+    assert client.put(
+        "/api/settings/profile",
+        headers=h_staff,
+        json={"name": "Hijack", "address": "X", "state": "AP", "state_code": "37"},
+    ).status_code == 403
+
+    assert client.delete("/api/settings/logo", headers=h1).status_code == 200
+    assert client.get("/api/settings/logo", headers=h1).status_code == 404
+
+
+def test_settings_invoice_tax_payment_fy_lock_and_history_preservation(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "setlock@jk.com", "Lock Biz")
+    c = _create_customer(client, h, "Buyer Lock")
+    p = _create_product(client, h, "Machined Shaft", "1000.00", "18")
+
+    inv1 = _issue_invoice(client, h, c["id"], p["id"], "1", "1000.00", "2026-12-10")
+    inv1_detail = client.get(f"/api/invoices/{inv1['id']}", headers=h).json()
+    assert inv1_detail["grand_total"] == "1180.00"
+
+    # Update Tax, Invoice, Payment, Notifications, Appearance settings
+    assert client.put(
+        "/api/settings/tax",
+        headers=h,
+        json={
+            "gst_registration_type": "REGULAR",
+            "default_gst_rate": "5.00",
+            "default_hsn_code": "8483",
+            "tax_inclusive_pricing": True,
+            "reverse_charge_applicable": True,
+            "rounding_mode": "ROUND_HALF_UP",
+            "gst_invoice_format": "TAX_INVOICE",
+        },
+    ).status_code == 200
+
+    assert client.put(
+        "/api/settings/invoice",
+        headers=h,
+        json={
+            "invoice_type": "CREDIT",
+            "invoice_prefix": "NEW",
+            "voucher_prefix": "NEW",
+            "next_invoice_number": 100,
+            "voucher_padding": 4,
+            "manual_numbering": False,
+            "fy_numbering": True,
+            "invoice_footer": "Thank you for your business",
+        },
+    ).status_code == 200
+
+    # Sample PDF generates cleanly
+    sample_pdf = client.get("/api/settings/invoice/sample-pdf", headers=h)
+    assert sample_pdf.status_code == 200
+    assert sample_pdf.content.startswith(b"%PDF")
+
+    # Historical invoice 1 snapshot/totals untouched!
+    inv1_after = client.get(f"/api/invoices/{inv1['id']}", headers=h).json()
+    assert inv1_after["grand_total"] == "1180.00"
+    assert inv1_after["number"] == inv1_detail["number"]
+
+    # Period lock blocks issuing invoices on or before lock date
+    assert client.put(
+        "/api/settings/financial-year",
+        headers=h,
+        json={
+            "active_financial_year": "26-27",
+            "fy_start_month": 4,
+            "fy_start_day": 1,
+            "currency": "INR",
+            "date_format": "DD-MM-YYYY",
+            "number_format": "INDIAN",
+            "decimal_precision": 2,
+            "locked_until_date": "2026-12-31",
+            "closed_financial_years": [],
+        },
+    ).status_code == 200
+
+    draft2 = client.post(
+        "/api/invoices",
+        headers=h,
+        json={"customer_id": c["id"], "issue_date": "2026-12-20", "items": [{"product_id": p["id"], "use_product_description": True, "quantity": "1", "rate": "1000"}]},
+    ).json()
+    locked_issue = client.post(f"/api/invoices/{draft2['id']}/issue", headers=h)
+    assert locked_issue.status_code == 409
+
+    # Unlocking date allows issuing cleanly
+    assert client.put(
+        "/api/settings/financial-year",
+        headers=h,
+        json={
+            "active_financial_year": "26-27",
+            "fy_start_month": 4,
+            "fy_start_day": 1,
+            "currency": "INR",
+            "date_format": "DD-MM-YYYY",
+            "number_format": "INDIAN",
+            "decimal_precision": 2,
+            "locked_until_date": None,
+            "closed_financial_years": [],
+        },
+    ).status_code == 200
+    assert client.post(f"/api/invoices/{draft2['id']}/issue", headers=h).status_code == 200
+
+
+def test_settings_security_audit_backup_restore_and_csv(test_ctx):
+    client, _ = test_ctx
+    h = _setup_business(client, "setsec@jk.com", "Security Biz")
+    _create_customer(client, h, "ImportTarget Co", area="GUNTUR")
+    _create_product(client, h, "Bolt M8", "25.00", "18")
+
+    # Export CSV & re-import with duplicate check
+    cust_csv = client.get("/api/settings/data/export/customers", headers=h)
+    assert cust_csv.status_code == 200
+    assert "ImportTarget Co" in cust_csv.text
+
+    imp = client.post(
+        "/api/settings/data/import/customers",
+        headers=h,
+        files={
+            "file": (
+                "custs.csv",
+                b"Company Name,Billing Address,State,State Code\nImportTarget Co,Addr,AP,37\nNew Imported Co,Plot 9,AP,37\n",
+                "text/csv",
+            )
+        },
+    )
+    assert imp.status_code == 200
+    assert imp.json()["created"] == 1
+    assert imp.json()["skipped"] == 1
+
+    # Encrypted backup download updates verified last_backup_at & audit logs
+    bkp = client.post("/api/settings/data/backup", headers=h, json={"passphrase": "StrongBackupKey99"})
+    assert bkp.status_code == 200
+    assert b"\"encrypted\": true" in bkp.content
+
+    dash = client.get("/api/dashboard", headers=h).json()
+    assert dash["system"]["backup_configured"] is True
+
+    # Restore into Business 2 verifies passphrase & restores non-duplicates only
+    h2 = _setup_business(client, "setsec2@jk.com", "Restore Target Biz")
+    bad_restore = client.post(
+        "/api/settings/data/restore",
+        headers=h2,
+        data={"confirm": "true", "passphrase": "WrongKey"},
+        files={"file": ("bkp.enc.json", bkp.content, "application/json")},
+    )
+    assert bad_restore.status_code == 422
+
+    ok_restore = client.post(
+        "/api/settings/data/restore",
+        headers=h2,
+        data={"confirm": "true", "passphrase": "StrongBackupKey99"},
+        files={"file": ("bkp.enc.json", bkp.content, "application/json")},
+    )
+    assert ok_restore.status_code == 200, ok_restore.text
+    assert ok_restore.json()["restored"]["customers"] == 2
+    assert ok_restore.json()["restored"]["products"] == 1
+
+    # Audit logs recorded for backup & imports
+    logs = client.get("/api/settings/audit-logs", headers=h).json()
+    assert logs["total"] >= 2
+    assert any(row["action"] == "DATA_BACKUP_CREATED" for row in logs["items"])
+
+    # Security overview & logout-all invalidates token immediately
+    sec_info = client.get("/api/settings/security", headers=h).json()
+    assert sec_info["token_version"] == 1
+    assert client.post("/api/auth/logout-all", headers=h).status_code == 200
+    assert client.get("/api/settings/all", headers=h).status_code == 401

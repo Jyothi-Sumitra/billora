@@ -116,15 +116,65 @@ def _render_template(invoice: Invoice, business: Business, template_path: str | 
     return output.getvalue()
 
 
+from datetime import date as _date
+from types import SimpleNamespace
+
+
 def _render_default(invoice: Invoice, business: Business) -> bytes:
-    buf=BytesIO(); doc=SimpleDocTemplate(buf,pagesize=A4,rightMargin=10*mm,leftMargin=10*mm,topMargin=9*mm,bottomMargin=9*mm); styles=getSampleStyleSheet(); normal=ParagraphStyle("small",parent=styles["Normal"],fontSize=8,leading=10); p=lambda x:Paragraph(str(x or "-"),normal)
-    story=[Paragraph(f"<b>{business.name}</b><br/>GSTIN: {business.gstin or '-'} | {business.state} ({business.state_code})",normal),Spacer(1,3*mm),Paragraph("<b>TAX INVOICE [CREDIT]</b>",normal)]
-    customer=json.loads(invoice.customer_snapshot); story += [Spacer(1,2*mm),p(f"<b>Bill To:</b> {customer['company_name']}<br/>{customer['billing_address']}<br/>Invoice: {invoice.number or 'DRAFT'} | {invoice.issue_date.strftime('%d-%m-%Y')}")]
-    data=[["#","Description","HSN","Qty","Rate","GST","Taxable"]]+[[x.position,x.description,x.hsn_code or '-',x.quantity,f"{x.rate:,.2f}",f"{x.gst_rate:g}%",f"{x.taxable_value:,.2f}"] for x in invoice.items]
-    table=Table(data,colWidths=[10*mm,75*mm,20*mm,18*mm,22*mm,17*mm,28*mm]); table.setStyle(TableStyle([("GRID",(0,0),(-1,-1),.5,colors.HexColor("#315f8d")),("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1e5d96")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTSIZE",(0,0),(-1,-1),7)]))
-    tax_rows=[["SN","Description","Taxable Value","CGST","SGST","IGST","Total Value"]]+[[idx,desc,f"{tx:,.2f}",f"{cg:,.2f}",f"{sg:,.2f}",f"{ig:,.2f}",f"{tot:,.2f}"] for idx,(desc,tx,cg,sg,ig,tot) in enumerate(_tax_structure_rows(invoice),1)]
-    tax_table=Table(tax_rows,colWidths=[12*mm,54*mm,28*mm,25*mm,25*mm,22*mm,24*mm]); tax_table.setStyle(TableStyle([("GRID",(0,0),(-1,-1),.5,colors.HexColor("#315f8d")),("BACKGROUND",(0,0),(-1,0),colors.HexColor("#e7f0fa")),("FONTSIZE",(0,0),(-1,-1),7)]))
-    story += [Spacer(1,3*mm),table,Spacer(1,3*mm),p(f"Goods value: Rs. {invoice.taxable_total:,.2f}<br/>CGST: Rs. {invoice.cgst_total:,.2f} | SGST: Rs. {invoice.sgst_total:,.2f} | IGST: Rs. {invoice.igst_total:,.2f}<br/><b>Total: Rs. {invoice.grand_total:,.2f}</b><br/>{invoice.amount_words}"),Spacer(1,3*mm),tax_table]; doc.build(story); return buf.getvalue()
+    buf = BytesIO()
+    s = business.settings
+    doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=10 * mm, leftMargin=10 * mm, topMargin=9 * mm, bottomMargin=9 * mm)
+    styles = getSampleStyleSheet()
+    normal = ParagraphStyle("small", parent=styles["Normal"], fontSize=8, leading=10)
+    p = lambda x: Paragraph(str(x or "-"), normal)
+    rcm_badge = " (Reverse Charge Applicable)" if (s and s.reverse_charge_applicable) else ""
+    fmt_title = (s.gst_invoice_format.replace("_", " ") if (s and s.gst_invoice_format) else "TAX INVOICE")
+    story = [
+        Paragraph(f"<b>{business.name}</b><br/>GSTIN: {business.gstin or '-'} | {business.state} ({business.state_code})<br/>{business.address}", normal),
+        Spacer(1, 3 * mm),
+        Paragraph(f"<b>{fmt_title} [{(s.invoice_type if s else 'CREDIT')}]{rcm_badge}</b>", normal),
+    ]
+    customer = json.loads(invoice.customer_snapshot)
+    story += [
+        Spacer(1, 2 * mm),
+        p(f"<b>Bill To:</b> {customer['company_name']}<br/>{customer['billing_address']}<br/>Invoice: {invoice.number or 'DRAFT'} | {invoice.issue_date.strftime('%d-%m-%Y')} | Place of Supply: {invoice.place_of_supply}"),
+    ]
+    data = [["#", "Description", "HSN", "Qty", "Rate", "GST", "Taxable"]] + [
+        [x.position, x.description, x.hsn_code or "-", x.quantity, f"{x.rate:,.2f}", f"{x.gst_rate:g}%", f"{x.taxable_value:,.2f}"]
+        for x in invoice.items
+    ]
+    table = Table(data, colWidths=[10 * mm, 75 * mm, 20 * mm, 18 * mm, 22 * mm, 17 * mm, 28 * mm])
+    table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#315f8d")),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e5d96")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+    ]))
+    tax_rows = [["SN", "Description", "Taxable Value", "CGST", "SGST", "IGST", "Total Value"]] + [
+        [idx, desc, f"{tx:,.2f}", f"{cg:,.2f}", f"{sg:,.2f}", f"{ig:,.2f}", f"{tot:,.2f}"]
+        for idx, (desc, tx, cg, sg, ig, tot) in enumerate(_tax_structure_rows(invoice), 1)
+    ]
+    tax_table = Table(tax_rows, colWidths=[12 * mm, 54 * mm, 28 * mm, 25 * mm, 25 * mm, 22 * mm, 24 * mm])
+    tax_table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#315f8d")),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e7f0fa")),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+    ]))
+    story += [
+        Spacer(1, 3 * mm),
+        table,
+        Spacer(1, 3 * mm),
+        p(f"Goods value: Rs. {invoice.taxable_total:,.2f}<br/>CGST: Rs. {invoice.cgst_total:,.2f} | SGST: Rs. {invoice.sgst_total:,.2f} | IGST: Rs. {invoice.igst_total:,.2f}<br/><b>Total: Rs. {invoice.grand_total:,.2f}</b><br/>{invoice.amount_words}"),
+        Spacer(1, 3 * mm),
+        tax_table,
+    ]
+    if s and s.show_bank_details and s.bank_name:
+        story += [Spacer(1, 3 * mm), p(f"<b>Bank Details:</b> {s.bank_name} | A/C: {s.account_number or '-'} | IFSC: {s.ifsc_code or '-'} | Branch: {s.branch or '-'}")]
+    if s and (s.terms or s.default_notes or s.invoice_footer):
+        extras = "<br/>".join(filter(None, [s.default_notes, f"Terms: {s.terms}" if s.terms else None, s.invoice_footer]))
+        story += [Spacer(1, 2 * mm), p(extras)]
+    doc.build(story)
+    return buf.getvalue()
 
 
 def render_invoice(
@@ -136,3 +186,56 @@ def render_invoice(
     if template_bytes or template_path:
         return _render_template(invoice, business, template_path=template_path, template_bytes=template_bytes)
     return _render_default(invoice, business)
+
+
+def render_sample_invoice(
+    business: Business,
+    template_path: str | None = None,
+    template_bytes: bytes | None = None,
+) -> bytes:
+    s = business.settings
+    prefix = (s.voucher_prefix if s else "GST") or "GST"
+    fy = (s.active_financial_year if s else "26-27") or "26-27"
+    seq = (s.next_invoice_number if s else 1) or 1
+    pad = (s.voucher_padding if s else 0) or 0
+    num_str = str(seq).zfill(pad) if pad > 0 else str(seq)
+    gst_rate = Decimal(str(s.default_gst_rate)) if (s and s.default_gst_rate is not None) else Decimal("18.00")
+    half_tax = Decimal("1000.00") * (gst_rate / Decimal("200"))
+    sample_item = SimpleNamespace(
+        position=1,
+        description="Sample Manufacturing Product (Preview)",
+        hsn_code=(s.default_hsn_code if s else None) or "4901",
+        quantity=Decimal("1.000"),
+        rate=Decimal("1000.00"),
+        gst_rate=gst_rate,
+        taxable_value=Decimal("1000.00"),
+        cgst_amount=half_tax,
+        sgst_amount=half_tax,
+        igst_amount=Decimal("0.00"),
+    )
+    grand = Decimal("1000.00") + half_tax + half_tax
+    sample_inv = SimpleNamespace(
+        number=f"{prefix}/{fy}/{num_str}",
+        issue_date=_date.today(),
+        dc_number="DC-PREVIEW",
+        dc_date=_date.today(),
+        lr_number="",
+        transport="Sample Logistics",
+        vehicle_number="AP16AB1234",
+        place_of_supply=(s.default_place_of_supply if s else None) or business.state,
+        customer_snapshot=json.dumps({
+            "company_name": "Sample Customer Pvt. Ltd.",
+            "billing_address": "MG Road, Sample Industrial Area",
+            "gstin": "37AABCU9603R1ZM",
+            "state": business.state,
+            "state_code": business.state_code,
+        }),
+        items=[sample_item],
+        taxable_total=Decimal("1000.00"),
+        cgst_total=half_tax,
+        sgst_total=half_tax,
+        igst_total=Decimal("0.00"),
+        grand_total=grand,
+        amount_words="Sample Preview Only",
+    )
+    return render_invoice(sample_inv, business, template_path=template_path, template_bytes=template_bytes)

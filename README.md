@@ -37,3 +37,20 @@ The API is served at `http://localhost:8000`, with API docs at `/docs`; the clie
 ## PDF reference
 
 Place the source document at `reference/Invoice.pdf`. It was not included in the initial repository, so the current layout is a configurable professional GST layout and needs a final visual calibration pass once that file is supplied.
+
+## Settings & Configuration Module
+
+The `/settings` module organizes business configuration across 12 categories:
+
+- Business Profile (GSTIN validation, Indian address, bank details, logo & signature upload)
+- Invoice Configuration (voucher series, defaults, PDF options, custom PDF template management, sample PDF preview)
+- Tax & GST Configuration (CGST/SGST/IGST rules, HSN defaults, rounding, inclusive/RCM flags)
+- Payment Settings (bank/cash/UPI/cheque accounts, supported modes, BR/CR/ADV series)
+- Financial Year & Accounting (Apr 1 – Mar 31 Indian FY, period lock date, FY close/reopen)
+- User & Access Management (`OWNER`, `ADMIN`, `ACCOUNTANT`, `STAFF`, `VIEWER` roles stored in PostgreSQL)
+- Notifications & Reminders (in-app alert preferences plus optional SMTP/Resend email and WhatsApp metadata fields — external provider credentials must be configured before live email/WhatsApp dispatch)
+- Appearance & Preferences (light/dark theme, accent color, table density, default landing page)
+- Security (password rotation, session versioning, logout all devices, PostgreSQL login history)
+- Data Management (SHA-256 verified or passphrase-encrypted Fernet JSON backups, safe master-data restore, CSV exports, duplicate-safe customer/product CSV imports)
+- Audit Logs (append-only `audit_logs` table per business)
+- About & Support (Solution Ultimate version, release notes, support contacts)

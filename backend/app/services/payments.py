@@ -23,6 +23,7 @@ from app.models import (
     VoucherSeriesKind,
 )
 from app.schemas import PaymentAllocationIn, PaymentIn, PaymentUpdateIn
+from app.services.audit import assert_period_open
 from app.services.financial_year import date_to_fy_short
 from app.services.gst import money
 from app.services.ledger import balance_label, get_customer_balance, record_adjustment
@@ -299,6 +300,7 @@ def _record_payment_locked(db: Session, business: Business, data: PaymentIn, use
     amt = money(data.amount)
     if amt <= Decimal("0.00"):
         raise HTTPException(422, "Payment amount must be greater than zero")
+    assert_period_open(business, data.receipt_date)
 
     customer = (
         db.query(Customer)
@@ -405,6 +407,8 @@ def update_payment(
         amt = money(data.amount)
         if amt <= Decimal("0.00"):
             raise HTTPException(422, "Payment amount must be greater than zero")
+        assert_period_open(business, receipt.receipt_date)
+        assert_period_open(business, data.receipt_date)
 
         customer = (
             db.query(Customer)
@@ -541,6 +545,7 @@ def reverse_payment(db: Session, business: Business, payment_id: int, reason: st
         return receipt
     if not reason.strip():
         raise HTTPException(422, "Reversal reason is required")
+    assert_period_open(business, datetime.now(timezone.utc).date())
 
     receipt.status = PaymentStatus.REVERSED
     receipt.reversed_at = datetime.now(timezone.utc)

@@ -261,3 +261,166 @@ class PaymentReceiptOut(ORM):
     reversed_at: datetime | None = None
     reversal_reason: str | None = None
     allocations: list[PaymentAllocationOut] = []
+
+
+class SettingsProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    gstin: str | None = Field(default=None, max_length=15)
+    registration_details: str | None = None
+    business_type: str | None = Field(default="Manufacturing", max_length=80)
+    address: str = Field(min_length=1)
+    city: str | None = Field(default=None, max_length=100)
+    state: str = Field(min_length=1, max_length=80)
+    state_code: str = Field(pattern=r"^\d{2}$")
+    pincode: str | None = Field(default=None, max_length=10)
+    phone: str | None = Field(default=None, max_length=50)
+    email: EmailStr | None = None
+    website: str | None = Field(default=None, max_length=255)
+    bank_name: str | None = Field(default=None, max_length=150)
+    account_number: str | None = Field(default=None, max_length=80)
+    account_holder_name: str | None = Field(default=None, max_length=150)
+    ifsc_code: str | None = Field(default=None, max_length=20)
+    branch: str | None = Field(default=None, max_length=150)
+    terms: str | None = None
+
+    @field_validator("gstin")
+    @classmethod
+    def _val_gstin(cls, v: str | None) -> str | None:
+        if not v or not v.strip():
+            return None
+        s = v.strip().upper()
+        import re
+        if not re.match(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$", s):
+            raise ValueError("GSTIN must be a valid 15-character Indian GSTIN (e.g. 37AVIPV0643F1ZF)")
+        return s
+
+    @field_validator("pincode")
+    @classmethod
+    def _val_pin(cls, v: str | None) -> str | None:
+        if not v or not v.strip():
+            return None
+        s = v.strip()
+        import re
+        if not re.match(r"^[1-9][0-9]{5}$", s):
+            raise ValueError("PIN code must be 6 digits")
+        return s
+
+    @field_validator("ifsc_code")
+    @classmethod
+    def _val_ifsc(cls, v: str | None) -> str | None:
+        if not v or not v.strip():
+            return None
+        s = v.strip().upper()
+        import re
+        if not re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", s):
+            raise ValueError("IFSC must be 11 characters (e.g. SBIN0001234)")
+        return s
+
+
+class SettingsInvoiceIn(BaseModel):
+    invoice_type: str = Field(default="CREDIT", max_length=20)
+    invoice_prefix: str = Field(default="GST", min_length=1, max_length=20)
+    voucher_prefix: str = Field(default="GST", min_length=1, max_length=20)
+    next_invoice_number: int = Field(default=1, ge=1)
+    voucher_padding: int = Field(default=0, ge=0, le=10)
+    manual_numbering: bool = False
+    fy_numbering: bool = True
+    default_notes: str | None = None
+    default_payment_terms: str | None = Field(default=None, max_length=150)
+    default_due_days: int = Field(default=30, ge=0, le=365)
+    invoice_footer: str | None = None
+    terms: str | None = None
+    pdf_page_size: str = Field(default="A4", max_length=20)
+    pdf_filename_format: str = Field(default="{number}", max_length=120)
+    invoice_layout: str = Field(default="standard", max_length=40)
+    show_dc_fields: bool = True
+    show_transport_fields: bool = True
+    show_bank_details: bool = True
+    show_signature: bool = True
+
+
+class SettingsTaxIn(BaseModel):
+    gst_registration_type: str = Field(default="REGULAR", max_length=40)
+    default_gst_rate: Decimal = Field(default=Decimal("18.00"), ge=0, le=100)
+    default_hsn_code: str | None = Field(default=None, max_length=20)
+    default_place_of_supply: str | None = Field(default=None, max_length=150)
+    tax_inclusive_pricing: bool = False
+    reverse_charge_applicable: bool = False
+    rounding_mode: str = Field(default="ROUND_HALF_UP", max_length=30)
+    gst_invoice_format: str = Field(default="TAX_INVOICE", max_length=40)
+
+
+class SettingsPaymentIn(BaseModel):
+    bank_name: str | None = Field(default=None, max_length=150)
+    account_number: str | None = Field(default=None, max_length=80)
+    account_holder_name: str | None = Field(default=None, max_length=150)
+    ifsc_code: str | None = Field(default=None, max_length=20)
+    branch: str | None = Field(default=None, max_length=150)
+    cash_account_name: str = Field(default="Cash in Hand", min_length=1, max_length=150)
+    upi_id: str | None = Field(default=None, max_length=120)
+    upi_name: str | None = Field(default=None, max_length=120)
+    cheque_favouring: str | None = Field(default=None, max_length=150)
+    supported_payment_modes: str = Field(default="CASH,BANK_TRANSFER,UPI,CHEQUE,OTHER", max_length=200)
+    default_payment_mode: str = Field(default="BANK_TRANSFER", max_length=30)
+    payment_receipt_format: str = Field(default="STANDARD", max_length=40)
+    require_payment_reference: bool = False
+    payment_narration_template: str | None = Field(default=None, max_length=255)
+    allow_customer_advance: bool = True
+    auto_allocate_fifo: bool = True
+
+
+class SettingsFinancialYearIn(BaseModel):
+    active_financial_year: str = Field(min_length=4, max_length=10)
+    fy_start_month: int = Field(default=4, ge=1, le=12)
+    fy_start_day: int = Field(default=1, ge=1, le=31)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    date_format: str = Field(default="DD-MM-YYYY", max_length=20)
+    number_format: str = Field(default="INDIAN", max_length=20)
+    decimal_precision: int = Field(default=2, ge=0, le=4)
+    locked_until_date: date | None = None
+    closed_financial_years: list[str] = []
+
+
+class SettingsNotificationsIn(BaseModel):
+    notify_invoice_created: bool = True
+    notify_payment_received: bool = True
+    notify_overdue_invoices: bool = True
+    notify_outstanding_balance: bool = True
+    notify_payment_reminders: bool = False
+    notify_backup_completion: bool = True
+    notify_security_alerts: bool = True
+    email_provider: str | None = Field(default=None, max_length=60)
+    email_sender: EmailStr | None = None
+    email_enabled: bool = False
+    whatsapp_provider: str | None = Field(default=None, max_length=60)
+    whatsapp_number: str | None = Field(default=None, max_length=30)
+    whatsapp_enabled: bool = False
+
+
+class SettingsAppearanceIn(BaseModel):
+    theme_mode: str = Field(default="light", pattern=r"^(light|dark)$")
+    accent_color: str = Field(default="#175ea8", pattern=r"^#[0-9a-fA-F]{6}$")
+    sidebar_collapsed: bool = False
+    language: str = Field(default="en", max_length=10)
+    currency_display: str = Field(default="₹", max_length=10)
+    date_format: str = Field(default="DD-MM-YYYY", max_length=20)
+    number_format: str = Field(default="INDIAN", max_length=20)
+    default_dashboard_period: str = Field(default="fy", max_length=20)
+    table_density: str = Field(default="comfortable", pattern=r"^(comfortable|compact)$")
+    default_landing_page: str = Field(default="/dashboard", max_length=40)
+    invoice_preview_zoom: int = Field(default=100, ge=50, le=200)
+
+
+class SettingsSecurityIn(BaseModel):
+    session_timeout_minutes: int = Field(default=480, ge=15, le=10080)
+    two_factor_ready: bool = False
+    recovery_email: EmailStr | None = None
+
+
+class BackupRequestIn(BaseModel):
+    passphrase: str | None = None
+
+
+class RestoreBackupIn(BaseModel):
+    confirm: bool = False
+    passphrase: str | None = None

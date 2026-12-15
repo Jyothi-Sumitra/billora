@@ -10,6 +10,8 @@ import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
 import { InvoiceHistoryPage } from './pages/InvoiceHistoryPage';
 import { PaymentsPage } from './pages/PaymentsPage';
 import { UsersPage } from './pages/UsersPage';
+import { SettingsPage } from './pages/settings/SettingsPage';
+import { applyAppearancePreferences } from './pages/settings/theme';
 import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
@@ -30,9 +32,10 @@ function Shell({ children }: { children: React.ReactNode }) {
   const [role, setRole] = useState<string>('');
   useEffect(() => {
     if (!localStorage.getItem('token')) return;
-    api<{ role?: string }>('/api/auth/me')
-      .then((u) => {
-        if (u?.role) setRole(u.role);
+    api<{ user?: { role?: string }; appearance?: { theme_mode?: string; accent_color?: string; table_density?: string } }>('/api/settings/all')
+      .then((res) => {
+        if (res?.user?.role) setRole(res.user.role);
+        if (res?.appearance) applyAppearancePreferences(res.appearance);
       })
       .catch(() => {});
   }, []);
@@ -581,7 +584,9 @@ function App() {
       <Route path="/products" element={<Catalogue kind="products" />} />
       <Route path="/customers" element={<Catalogue kind="customers" />} />
       <Route path="/users" element={<UsersPage Shell={Shell} />} />
-      <Route path="/settings" element={<VoucherSettingsPage Shell={Shell} />} />
+      <Route path="/settings" element={<SettingsPage Shell={Shell} />} />
+      <Route path="/settings/:category" element={<SettingsPage Shell={Shell} />} />
+      <Route path="/voucher-series" element={<VoucherSettingsPage Shell={Shell} />} />
       <Route path="/template" element={<Template />} />
       <Route path="/invoices" element={<InvoiceHistoryPage Shell={Shell} />} />
       <Route path="*" element={hasToken ? <DashboardPage Shell={Shell} /> : <Login />} />

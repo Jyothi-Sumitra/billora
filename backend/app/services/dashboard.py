@@ -503,6 +503,7 @@ def get_dashboard_data(
         db_ok = False
     db_ms = round((time.perf_counter() - t0) * 1000, 1)
 
+    biz_settings = business.settings
     return {
         "as_of_date": today.isoformat(),
         "active_financial_year": active_fy,
@@ -537,7 +538,11 @@ def get_dashboard_data(
             "database_connected": db_ok,
             "database_engine": "PostgreSQL" if dialect == "postgresql" else dialect,
             "database_latency_ms": db_ms,
-            "backup_configured": False,
-            "backup_status": "No automated backup monitoring configured",
+            "backup_configured": bool(biz_settings and biz_settings.last_backup_at),
+            "backup_status": (
+                f"Last manual backup verified: {biz_settings.last_backup_at.isoformat()}"
+                if (biz_settings and biz_settings.last_backup_at)
+                else "No automated backup monitoring configured"
+            ),
         },
     }

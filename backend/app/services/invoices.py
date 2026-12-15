@@ -20,6 +20,7 @@ from app.models import (
     User,
 )
 from app.schemas import InvoiceIn
+from app.services.audit import assert_period_open
 from app.services.gst import amount_in_words, calculate_line, money
 from app.services.ledger import record_adjustment
 from app.services.vouchers import allocate_invoice_voucher
@@ -68,6 +69,8 @@ def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | 
             raise HTTPException(422, "Please enter a custom description or select existing product description")
         rate = row.rate if row.rate is not None else (product.default_rate if product else Decimal("0"))
         gst = row.gst_rate if row.gst_rate is not None else (product.gst_rate if product else Decimal("0"))
+        if business.settings and business.settings.tax_inclusive_pricing and gst > Decimal("0"):
+            rate = (rate * Decimal("100")) / (Decimal("100") + gst)
         hsn = row.hsn_code or (product.hsn_code if product else None)
         unit = row.unit or (product.unit if product else "Nos")
         tax = calculate_line(row.quantity, rate, gst, intra)
@@ -117,6 +120,7 @@ def issue(db: Session, business: Business, invoice_id: int, user: User | None = 
         raise HTTPException(409, "Only drafts can be issued")
     if not invoice.customer_id:
         raise HTTPException(422, "Invoice must belong to a customer")
+    assert_period_open(business, invoice.issue_date)
 
     full_number, fy, voucher_type, voucher_number = allocate_invoice_voucher(db, business, invoice.issue_date)
     invoice.number = full_number
@@ -159,6 +163,7 @@ def cancel_invoice(db: Session, business: Business, invoice_id: int, reason: str
         raise HTTPException(409, "Only issued invoices can be cancelled via reversal")
     if not reason.strip():
         raise HTTPException(422, "Cancellation reason is required")
+    assert_period_open(business, datetime.now(timezone.utc).date())
 
     allocated = (
         db.query(func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))

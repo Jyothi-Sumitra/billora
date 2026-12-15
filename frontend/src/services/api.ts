@@ -49,3 +49,39 @@ export async function openAuthBlob(path: string, filename?: string): Promise<voi
     window.open(url, '_blank');
   }
 }
+
+export async function downloadPostBlob(path: string, body: unknown, fallbackFilename: string): Promise<void> {
+  const res = await fetch(API + path, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    localStorage.removeItem('token');
+    window.location.assign('/login');
+    return;
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Backup download failed' }));
+    throw new Error(typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail));
+  }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = cd.match(/filename="?([^"]+)"?/i);
+  const filename = m?.[1] || fallbackFilename;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export async function fetchProtectedImageUrl(path: string): Promise<string | null> {
+  const res = await fetch(API + path, { headers: authHeaders() });
+  if (!res.ok) return null;
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}

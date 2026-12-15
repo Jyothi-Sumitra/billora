@@ -16,6 +16,7 @@ from app.models import (
     User,
     VoucherSeriesKind,
 )
+from app.services.audit import assert_period_open
 from app.services.financial_year import date_to_fy_short, fy_date_range
 from app.services.gst import money
 from app.services.vouchers import allocate_series_number
@@ -70,6 +71,7 @@ def record_opening_balance(
     amt = money(amount)
     if amt < Decimal("0.00"):
         raise HTTPException(422, "Opening balance amount cannot be negative")
+    assert_period_open(business, effective_date)
 
     fy = date_to_fy_short(effective_date)
     ob = OpeningBalance(
@@ -137,6 +139,7 @@ def record_adjustment(
         raise HTTPException(422, "Adjustment must specify either a positive debit or a positive credit amount")
     if not reason.strip():
         raise HTTPException(422, "Adjustment reason is required for audit trail")
+    assert_period_open(business, adjustment_date)
 
     fy = date_to_fy_short(adjustment_date)
     if voucher_type_override and voucher_number_override:

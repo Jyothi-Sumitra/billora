@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import json
 from pathlib import Path
 import re
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, or_, text
@@ -23,6 +24,7 @@ from app.core.security import (
     verify_password,
 )
 from app.models import (
+    AuditLog,
     Business,
     BusinessSettings,
     Customer,
@@ -31,6 +33,7 @@ from app.models import (
     Invoice,
     InvoiceStatus,
     InvoiceTemplate,
+    LoginEvent,
     OpeningBalance,
     PaymentAllocation,
     PaymentReceipt,
@@ -41,9 +44,10 @@ from app.models import (
     VoucherSeries,
     VoucherSeriesKind,
 )
-from app.pdf.invoice import render_invoice
+from app.pdf.invoice import render_invoice, render_sample_invoice
 from app.pdf.statement import render_statement_csv, render_statement_pdf
 from app.schemas import (
+    BackupRequestIn,
     BusinessIn,
     ChangePasswordIn,
     CustomerIn,
@@ -61,6 +65,14 @@ from app.schemas import (
     ProductIn,
     ProductOut,
     RegisterIn,
+    SettingsAppearanceIn,
+    SettingsFinancialYearIn,
+    SettingsInvoiceIn,
+    SettingsNotificationsIn,
+    SettingsPaymentIn,
+    SettingsProfileIn,
+    SettingsSecurityIn,
+    SettingsTaxIn,
     TokenOut,
     UserCreateIn,
     UserOut,
@@ -68,6 +80,16 @@ from app.schemas import (
     UserUpdateIn,
     VoucherSeriesIn,
     VoucherSeriesOut,
+)
+from app.services.audit import log_audit, parse_closed_fys, record_login_event
+from app.services.data_mgmt import (
+    export_business_backup,
+    export_customers_csv,
+    export_invoices_csv,
+    export_payments_csv,
+    import_customers_csv,
+    import_products_csv,
+    restore_business_backup,
 )
 from app.services.financial_year import available_financial_years, date_to_fy_short
 from app.services.dashboard import get_dashboard_data
@@ -104,6 +126,81 @@ def _ensure_postgres_user_columns() -> None:
         "CREATE INDEX IF NOT EXISTS ix_users_business_id ON users (business_id);",
         "ALTER TABLE invoice_templates ADD COLUMN IF NOT EXISTS template_bytes BYTEA;",
         "UPDATE users u SET business_id = b.id, role = 'OWNER' FROM businesses b WHERE b.owner_id = u.id AND u.business_id IS NULL;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS website VARCHAR(255);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS registration_details TEXT;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS business_type VARCHAR(80) DEFAULT 'Manufacturing';",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS city VARCHAR(100);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS pincode VARCHAR(10);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS logo_bytes BYTEA;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS logo_mime VARCHAR(80);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS signature_bytes BYTEA;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS signature_mime VARCHAR(80);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS account_holder_name VARCHAR(150);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS manual_numbering BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS fy_numbering BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_notes TEXT;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_payment_terms VARCHAR(150);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_due_days INTEGER NOT NULL DEFAULT 30;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS invoice_footer TEXT;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS pdf_page_size VARCHAR(20) NOT NULL DEFAULT 'A4';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS pdf_filename_format VARCHAR(120) NOT NULL DEFAULT '{number}';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS invoice_layout VARCHAR(40) NOT NULL DEFAULT 'standard';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS show_dc_fields BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS show_transport_fields BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS show_bank_details BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS show_signature BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS gst_registration_type VARCHAR(40) NOT NULL DEFAULT 'REGULAR';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_gst_rate NUMERIC(5,2) NOT NULL DEFAULT 18.00;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_hsn_code VARCHAR(20);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS tax_inclusive_pricing BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS reverse_charge_applicable BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS rounding_mode VARCHAR(30) NOT NULL DEFAULT 'ROUND_HALF_UP';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS gst_invoice_format VARCHAR(40) NOT NULL DEFAULT 'TAX_INVOICE';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS upi_id VARCHAR(120);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS upi_name VARCHAR(120);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS cash_account_name VARCHAR(150) NOT NULL DEFAULT 'Cash in Hand';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS cheque_favouring VARCHAR(150);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS supported_payment_modes VARCHAR(200) NOT NULL DEFAULT 'CASH,BANK_TRANSFER,UPI,CHEQUE,OTHER';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_payment_mode VARCHAR(30) NOT NULL DEFAULT 'BANK_TRANSFER';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS payment_receipt_format VARCHAR(40) NOT NULL DEFAULT 'STANDARD';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS require_payment_reference BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS payment_narration_template VARCHAR(255);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS allow_customer_advance BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS auto_allocate_fifo BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS fy_start_month INTEGER NOT NULL DEFAULT 4;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS fy_start_day INTEGER NOT NULL DEFAULT 1;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS date_format VARCHAR(20) NOT NULL DEFAULT 'DD-MM-YYYY';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS number_format VARCHAR(20) NOT NULL DEFAULT 'INDIAN';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS decimal_precision INTEGER NOT NULL DEFAULT 2;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS locked_until_date DATE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS closed_financial_years TEXT;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_invoice_created BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_payment_received BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_overdue_invoices BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_outstanding_balance BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_payment_reminders BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_backup_completion BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_security_alerts BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS email_provider VARCHAR(60);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS email_sender VARCHAR(255);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS email_enabled BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS whatsapp_provider VARCHAR(60);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS whatsapp_number VARCHAR(30);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS whatsapp_enabled BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS theme_mode VARCHAR(20) NOT NULL DEFAULT 'light';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS accent_color VARCHAR(20) NOT NULL DEFAULT '#175ea8';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS sidebar_collapsed BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS language VARCHAR(10) NOT NULL DEFAULT 'en';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS currency_display VARCHAR(10) NOT NULL DEFAULT '₹';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_dashboard_period VARCHAR(20) NOT NULL DEFAULT 'fy';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS table_density VARCHAR(20) NOT NULL DEFAULT 'comfortable';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS default_landing_page VARCHAR(40) NOT NULL DEFAULT '/dashboard';",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS invoice_preview_zoom INTEGER NOT NULL DEFAULT 100;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS session_timeout_minutes INTEGER NOT NULL DEFAULT 480;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS two_factor_ready BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS recovery_email VARCHAR(255);",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS auto_backup_enabled BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS last_backup_at TIMESTAMP;",
     ]
     with engine.begin() as conn:
         for sql in stmts:
@@ -162,16 +259,30 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Ses
     check_login_rate_limit(rate_key)
 
     u = db.query(User).filter_by(email=email).first()
+    ua = request.headers.get("user-agent")
     if not u or not verify_password(form.password, u.password_hash):
         record_failed_login(rate_key)
+        record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Invalid credentials")
         raise HTTPException(401, "Incorrect email or password", headers={"WWW-Authenticate": "Bearer"})
     if not u.active:
+        record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Account disabled")
         raise HTTPException(403, "User account has been deactivated. Contact your business administrator.")
 
     clear_failed_logins(rate_key)
     u.last_login_at = datetime.now(timezone.utc)
     db.commit()
+    record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
     return TokenOut(access_token=create_access_token(str(u.id), u.token_version, u.role.value))
+
+
+@app.post("/api/auth/logout-all")
+def logout_all_sessions(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    user.token_version += 1
+    biz_id = user.business_id or (user.business.id if user.business else None)
+    if biz_id:
+        log_audit(db, biz_id, user, "LOGOUT_ALL_DEVICES", "USER", user.id, "Revoked all active sessions")
+    db.commit()
+    return {"logged_out_all": True}
 
 
 @app.get("/api/auth/me", response_model=UserOut)
@@ -323,6 +434,8 @@ def create_user(
         created_by=actor.id,
     )
     db.add(u)
+    db.flush()
+    log_audit(db, b.id, actor, "USER_CREATED", "USER", u.id, f"Created user {u.email} with role {u.role.value}", new_values={"email": u.email, "role": u.role.value})
     db.commit()
     db.refresh(u)
     return u
@@ -358,6 +471,7 @@ def update_user(
         invalidate_tokens = True
     if invalidate_tokens:
         target.token_version += 1
+    log_audit(db, b.id, actor, "USER_UPDATED", "USER", target.id, f"Updated user {target.email}", new_values={"role": target.role.value, "active": target.active})
     db.commit()
     db.refresh(target)
     return target
@@ -381,6 +495,7 @@ def reset_user_password(
     _assert_user_manage_allowed(actor, target)
     target.password_hash = hash_password(data.new_password)
     target.token_version += 1
+    log_audit(db, b.id, actor, "USER_PASSWORD_RESET", "USER", target.id, f"Reset password for {target.email}")
     db.commit()
     return {"updated": True, "id": target.id}
 
@@ -451,7 +566,7 @@ def get_template(b: Business = Depends(current_business), db: Session = Depends(
 @app.post("/api/business/template")
 async def upload_template(
     file: UploadFile = File(...),
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -483,8 +598,23 @@ async def upload_template(
                 template_bytes=content,
             )
         )
+    log_audit(db, b.id, actor, "TEMPLATE_UPLOADED", "INVOICE_TEMPLATE", b.id, f"Uploaded custom template {file.filename}")
     db.commit()
     return {"uploaded": True, "filename": file.filename, "mode": "custom"}
+
+
+@app.delete("/api/business/template")
+def delete_template(
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    existing = db.get(InvoiceTemplate, b.id)
+    if existing:
+        db.delete(existing)
+        log_audit(db, b.id, actor, "TEMPLATE_REMOVED", "INVOICE_TEMPLATE", b.id, "Reverted to default invoice template")
+        db.commit()
+    return {"uploaded": False, "filename": None, "mode": "billora-default"}
 
 
 @app.get("/api/products", response_model=list[ProductOut])
@@ -847,6 +977,7 @@ def issue_invoice(
     db: Session = Depends(get_db),
 ):
     i = issue(db, b, invoice_id, user=user)
+    log_audit(db, b.id, user, "INVOICE_ISSUED", "INVOICE", i.id, f"Issued invoice {i.number}", commit=True)
     return {
         "id": i.id,
         "number": i.number,
@@ -866,6 +997,7 @@ def cancel_issued_invoice(
     db: Session = Depends(get_db),
 ):
     i = cancel_invoice(db, b, invoice_id, data.reason, user=user)
+    log_audit(db, b.id, user, "INVOICE_CANCELLED", "INVOICE", i.id, f"Cancelled invoice {i.number}: {data.reason}", commit=True)
     return {"id": i.id, "number": i.number, "status": i.status, "cancellation_reason": i.cancellation_reason}
 
 
@@ -1040,7 +1172,9 @@ def create_payment(
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
-    return record_payment(db=db, business=b, data=data, user=user)
+    pmt = record_payment(db=db, business=b, data=data, user=user)
+    log_audit(db, b.id, user, "PAYMENT_RECORDED", "PAYMENT", pmt.id, f"Recorded ₹{pmt.amount} ({pmt.voucher_type}/{pmt.voucher_number})", commit=True)
+    return pmt
 
 
 @app.put("/api/payments/{payment_id}", response_model=PaymentReceiptOut)
@@ -1051,7 +1185,9 @@ def edit_payment(
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
-    return update_payment(db=db, business=b, payment_id=payment_id, data=data, user=user)
+    pmt = update_payment(db=db, business=b, payment_id=payment_id, data=data, user=user)
+    log_audit(db, b.id, user, "PAYMENT_UPDATED", "PAYMENT", pmt.id, f"Updated payment ₹{pmt.amount} ({pmt.voucher_type}/{pmt.voucher_number})", commit=True)
+    return pmt
 
 
 @app.get("/api/payments")
@@ -1133,7 +1269,9 @@ def reverse_payment_endpoint(
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
-    return reverse_payment(db=db, business=b, payment_id=payment_id, reason=data.reason, user=user)
+    pmt = reverse_payment(db=db, business=b, payment_id=payment_id, reason=data.reason, user=user)
+    log_audit(db, b.id, user, "PAYMENT_REVERSED", "PAYMENT", pmt.id, f"Reversed payment {pmt.voucher_type}/{pmt.voucher_number}: {data.reason}", commit=True)
+    return pmt
 
 
 @app.get("/api/reports/outstanding")
@@ -1155,3 +1293,561 @@ def outstanding_report(
         financial_year=financial_year,
         include_inactive=include_inactive,
     )
+
+
+# --- COMPREHENSIVE SETTINGS MODULE ---
+
+def _get_or_create_settings(db: Session, b: Business) -> BusinessSettings:
+    s = b.settings
+    if not s:
+        s = BusinessSettings(business_id=b.id, active_financial_year=date_to_fy_short(date.today()))
+        db.add(s)
+        db.commit()
+        db.refresh(s)
+    return s
+
+
+def _mask_acct(val: str | None, user: User) -> str | None:
+    if not val:
+        return None
+    if user.role in (UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT):
+        return val
+    return f"{'*' * max(0, len(val) - 4)}{val[-4:]}" if len(val) > 4 else "****"
+
+
+@app.get("/api/settings/all")
+def get_all_settings(user: User = Depends(current_user), b: Business = Depends(current_business), db: Session = Depends(get_db)):
+    s = _get_or_create_settings(db, b)
+    tmpl = db.get(InvoiceTemplate, b.id)
+    user_count = db.query(User).filter(or_(User.business_id == b.id, User.id == b.owner_id)).count()
+    audit_count = db.query(AuditLog).filter_by(business_id=b.id).count()
+    return {
+        "user": {"id": user.id, "full_name": user.full_name, "email": user.email, "role": user.role.value},
+        "summary": {
+            "user_count": user_count,
+            "audit_count": audit_count,
+            "template_mode": "custom" if tmpl else "billora-default",
+            "template_filename": tmpl.original_filename if tmpl else None,
+            "has_logo": bool(b.logo_bytes),
+            "has_signature": bool(b.signature_bytes),
+        },
+        "profile": {
+            "name": b.name,
+            "gstin": b.gstin or "",
+            "registration_details": b.registration_details or "",
+            "business_type": b.business_type or "Manufacturing",
+            "address": b.address,
+            "city": b.city or "",
+            "state": b.state,
+            "state_code": b.state_code,
+            "pincode": b.pincode or "",
+            "phone": b.phone or "",
+            "email": b.email or "",
+            "website": b.website or "",
+            "bank_name": s.bank_name or "",
+            "account_number": _mask_acct(s.account_number, user) or "",
+            "account_holder_name": s.account_holder_name or "",
+            "ifsc_code": s.ifsc_code or "",
+            "branch": s.branch or "",
+            "terms": s.terms or "",
+            "has_logo": bool(b.logo_bytes),
+            "has_signature": bool(b.signature_bytes),
+        },
+        "invoice": {
+            "invoice_type": s.invoice_type,
+            "invoice_prefix": s.invoice_prefix,
+            "voucher_prefix": s.voucher_prefix,
+            "next_invoice_number": s.next_invoice_number,
+            "voucher_padding": s.voucher_padding,
+            "manual_numbering": s.manual_numbering,
+            "fy_numbering": s.fy_numbering,
+            "default_notes": s.default_notes or "",
+            "default_payment_terms": s.default_payment_terms or "",
+            "default_due_days": s.default_due_days,
+            "invoice_footer": s.invoice_footer or "",
+            "terms": s.terms or "",
+            "pdf_page_size": s.pdf_page_size,
+            "pdf_filename_format": s.pdf_filename_format,
+            "invoice_layout": s.invoice_layout,
+            "show_dc_fields": s.show_dc_fields,
+            "show_transport_fields": s.show_transport_fields,
+            "show_bank_details": s.show_bank_details,
+            "show_signature": s.show_signature,
+        },
+        "tax": {
+            "gstin": b.gstin or "",
+            "gst_registration_type": s.gst_registration_type,
+            "default_gst_rate": float(s.default_gst_rate),
+            "default_hsn_code": s.default_hsn_code or "",
+            "default_place_of_supply": s.default_place_of_supply or "",
+            "tax_inclusive_pricing": s.tax_inclusive_pricing,
+            "reverse_charge_applicable": s.reverse_charge_applicable,
+            "rounding_mode": s.rounding_mode,
+            "gst_invoice_format": s.gst_invoice_format,
+        },
+        "payment": {
+            "bank_name": s.bank_name or "",
+            "account_number": _mask_acct(s.account_number, user) or "",
+            "account_holder_name": s.account_holder_name or "",
+            "ifsc_code": s.ifsc_code or "",
+            "branch": s.branch or "",
+            "cash_account_name": s.cash_account_name,
+            "upi_id": s.upi_id or "",
+            "upi_name": s.upi_name or "",
+            "cheque_favouring": s.cheque_favouring or "",
+            "supported_payment_modes": s.supported_payment_modes,
+            "default_payment_mode": s.default_payment_mode,
+            "payment_receipt_format": s.payment_receipt_format,
+            "require_payment_reference": s.require_payment_reference,
+            "payment_narration_template": s.payment_narration_template or "",
+            "allow_customer_advance": s.allow_customer_advance,
+            "auto_allocate_fifo": s.auto_allocate_fifo,
+        },
+        "financial_year": {
+            "active_financial_year": s.active_financial_year,
+            "fy_start_month": s.fy_start_month,
+            "fy_start_day": s.fy_start_day,
+            "currency": s.currency,
+            "date_format": s.date_format,
+            "number_format": s.number_format,
+            "decimal_precision": s.decimal_precision,
+            "locked_until_date": s.locked_until_date.isoformat() if s.locked_until_date else None,
+            "closed_financial_years": parse_closed_fys(s.closed_financial_years),
+        },
+        "notifications": {
+            "notify_invoice_created": s.notify_invoice_created,
+            "notify_payment_received": s.notify_payment_received,
+            "notify_overdue_invoices": s.notify_overdue_invoices,
+            "notify_outstanding_balance": s.notify_outstanding_balance,
+            "notify_payment_reminders": s.notify_payment_reminders,
+            "notify_backup_completion": s.notify_backup_completion,
+            "notify_security_alerts": s.notify_security_alerts,
+            "email_provider": s.email_provider or "",
+            "email_sender": s.email_sender or "",
+            "email_enabled": s.email_enabled,
+            "whatsapp_provider": s.whatsapp_provider or "",
+            "whatsapp_number": s.whatsapp_number or "",
+            "whatsapp_enabled": s.whatsapp_enabled,
+        },
+        "appearance": {
+            "theme_mode": s.theme_mode,
+            "accent_color": s.accent_color,
+            "sidebar_collapsed": s.sidebar_collapsed,
+            "language": s.language,
+            "currency_display": s.currency_display,
+            "date_format": s.date_format,
+            "number_format": s.number_format,
+            "default_dashboard_period": s.default_dashboard_period,
+            "table_density": s.table_density,
+            "default_landing_page": s.default_landing_page,
+            "invoice_preview_zoom": s.invoice_preview_zoom,
+        },
+        "security": {
+            "session_timeout_minutes": s.session_timeout_minutes,
+            "two_factor_ready": s.two_factor_ready,
+            "recovery_email": s.recovery_email or "",
+        },
+        "data": {
+            "auto_backup_enabled": s.auto_backup_enabled,
+            "last_backup_at": s.last_backup_at.isoformat() if s.last_backup_at else None,
+        },
+    }
+
+
+@app.put("/api/settings/profile")
+def update_settings_profile(
+    data: SettingsProfileIn,
+    request: Request,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    prev = {"name": b.name, "gstin": b.gstin, "state_code": b.state_code}
+    for attr in ("name", "gstin", "registration_details", "business_type", "address", "city", "state", "state_code", "pincode", "phone", "email", "website"):
+        setattr(b, attr, getattr(data, attr))
+    s.bank_name = data.bank_name
+    if data.account_number is None or not data.account_number.startswith("****"):
+        s.account_number = data.account_number
+    s.account_holder_name = data.account_holder_name
+    s.ifsc_code = data.ifsc_code
+    s.branch = data.branch
+    s.terms = data.terms
+    log_audit(
+        db, b.id, actor, "SETTINGS_PROFILE_UPDATED", "BUSINESS_SETTINGS", b.id,
+        f"Updated business profile for {b.name}",
+        previous_values=prev,
+        new_values={"name": b.name, "gstin": b.gstin, "state_code": b.state_code},
+        ip_address=request.client.host if request.client else None,
+    )
+    db.commit()
+    return {"saved": True}
+
+
+@app.post("/api/settings/logo")
+async def upload_logo(
+    file: UploadFile = File(...),
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+    if (file.content_type or "").lower() not in allowed:
+        raise HTTPException(422, "Upload a PNG, JPEG, or WebP logo image")
+    content = await file.read()
+    if len(content) == 0 or len(content) > 2 * 1024 * 1024:
+        raise HTTPException(422, "Logo must be smaller than 2 MB")
+    b.logo_bytes = content
+    b.logo_mime = file.content_type
+    b.logo_path = f"db://logo-{b.id}"
+    log_audit(db, b.id, actor, "LOGO_UPLOADED", "BUSINESS", b.id, f"Uploaded business logo ({file.filename})")
+    db.commit()
+    return {"has_logo": True}
+
+
+@app.delete("/api/settings/logo")
+def remove_logo(
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    b.logo_bytes = None
+    b.logo_mime = None
+    b.logo_path = None
+    log_audit(db, b.id, actor, "LOGO_REMOVED", "BUSINESS", b.id, "Removed business logo")
+    db.commit()
+    return {"has_logo": False}
+
+
+@app.get("/api/settings/logo")
+def get_logo(b: Business = Depends(current_business)):
+    if not b.logo_bytes:
+        raise HTTPException(404, "No logo uploaded")
+    return Response(b.logo_bytes, media_type=b.logo_mime or "image/png")
+
+
+@app.post("/api/settings/signature")
+async def upload_signature(
+    file: UploadFile = File(...),
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+    if (file.content_type or "").lower() not in allowed:
+        raise HTTPException(422, "Upload a PNG, JPEG, or WebP signature image")
+    content = await file.read()
+    if len(content) == 0 or len(content) > 2 * 1024 * 1024:
+        raise HTTPException(422, "Signature must be smaller than 2 MB")
+    b.signature_bytes = content
+    b.signature_mime = file.content_type
+    log_audit(db, b.id, actor, "SIGNATURE_UPLOADED", "BUSINESS", b.id, f"Uploaded authorized signature ({file.filename})")
+    db.commit()
+    return {"has_signature": True}
+
+
+@app.delete("/api/settings/signature")
+def remove_signature(
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    b.signature_bytes = None
+    b.signature_mime = None
+    log_audit(db, b.id, actor, "SIGNATURE_REMOVED", "BUSINESS", b.id, "Removed authorized signature")
+    db.commit()
+    return {"has_signature": False}
+
+
+@app.get("/api/settings/signature")
+def get_signature(b: Business = Depends(current_business)):
+    if not b.signature_bytes:
+        raise HTTPException(404, "No signature uploaded")
+    return Response(b.signature_bytes, media_type=b.signature_mime or "image/png")
+
+
+@app.put("/api/settings/invoice")
+def update_settings_invoice(
+    data: SettingsInvoiceIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    for field, value in data.model_dump().items():
+        if field in ("invoice_prefix", "voucher_prefix") and isinstance(value, str):
+            value = value.strip().upper()
+        setattr(s, field, value)
+    log_audit(db, b.id, actor, "SETTINGS_INVOICE_UPDATED", "BUSINESS_SETTINGS", b.id, "Updated invoice configuration", new_values=data.model_dump())
+    db.commit()
+    return {"saved": True}
+
+
+@app.get("/api/settings/invoice/sample-pdf")
+def preview_sample_invoice_pdf(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+    tmpl = db.get(InvoiceTemplate, b.id)
+    pdf = render_sample_invoice(b, tmpl.storage_path if tmpl else None, tmpl.template_bytes if tmpl else None)
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="sample-invoice-preview.pdf"'})
+
+
+@app.put("/api/settings/tax")
+def update_settings_tax(
+    data: SettingsTaxIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    for field, value in data.model_dump().items():
+        setattr(s, field, value)
+    log_audit(db, b.id, actor, "SETTINGS_TAX_UPDATED", "BUSINESS_SETTINGS", b.id, "Updated GST and tax defaults", new_values=data.model_dump())
+    db.commit()
+    return {"saved": True}
+
+
+@app.put("/api/settings/payment")
+def update_settings_payment(
+    data: SettingsPaymentIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    for field, value in data.model_dump().items():
+        if field == "account_number" and isinstance(value, str) and value.startswith("****"):
+            continue
+        setattr(s, field, value)
+    log_audit(db, b.id, actor, "SETTINGS_PAYMENT_UPDATED", "BUSINESS_SETTINGS", b.id, "Updated payment and receipt configuration", new_values=data.model_dump())
+    db.commit()
+    return {"saved": True}
+
+
+@app.put("/api/settings/financial-year")
+def update_settings_fy(
+    data: SettingsFinancialYearIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    prev = {"active_financial_year": s.active_financial_year, "locked_until_date": str(s.locked_until_date)}
+    s.active_financial_year = data.active_financial_year.strip()
+    s.fy_start_month = data.fy_start_month
+    s.fy_start_day = data.fy_start_day
+    s.currency = data.currency.strip().upper()
+    s.date_format = data.date_format
+    s.number_format = data.number_format
+    s.decimal_precision = data.decimal_precision
+    s.locked_until_date = data.locked_until_date
+    s.closed_financial_years = json.dumps([x.strip() for x in data.closed_financial_years if x.strip()])
+    log_audit(
+        db, b.id, actor, "SETTINGS_FY_UPDATED", "BUSINESS_SETTINGS", b.id,
+        f"Updated financial year & accounting lock settings (FY {s.active_financial_year})",
+        previous_values=prev,
+        new_values=data.model_dump(),
+    )
+    db.commit()
+    return {"saved": True}
+
+
+@app.put("/api/settings/notifications")
+def update_settings_notifications(
+    data: SettingsNotificationsIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    for field, value in data.model_dump().items():
+        setattr(s, field, value)
+    log_audit(db, b.id, actor, "SETTINGS_NOTIFICATIONS_UPDATED", "BUSINESS_SETTINGS", b.id, "Updated notification and alert preferences")
+    db.commit()
+    return {"saved": True}
+
+
+@app.put("/api/settings/appearance")
+def update_settings_appearance(
+    data: SettingsAppearanceIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    for field, value in data.model_dump().items():
+        setattr(s, field, value)
+    log_audit(db, b.id, actor, "SETTINGS_APPEARANCE_UPDATED", "BUSINESS_SETTINGS", b.id, f"Updated theme/UI preferences ({data.theme_mode})")
+    db.commit()
+    return {"saved": True}
+
+
+@app.get("/api/settings/security")
+def get_security_overview(user: User = Depends(current_user), b: Business = Depends(current_business), db: Session = Depends(get_db)):
+    s = _get_or_create_settings(db, b)
+    q = db.query(LoginEvent)
+    if user.role in (UserRole.OWNER, UserRole.ADMIN):
+        q = q.filter(or_(LoginEvent.business_id == b.id, LoginEvent.user_id == user.id))
+    else:
+        q = q.filter(LoginEvent.user_id == user.id)
+    events = q.order_by(LoginEvent.id.desc()).limit(30).all()
+    return {
+        "session_timeout_minutes": s.session_timeout_minutes,
+        "two_factor_ready": s.two_factor_ready,
+        "recovery_email": s.recovery_email or "",
+        "token_version": user.token_version,
+        "login_events": [
+            {
+                "id": ev.id,
+                "email": ev.email,
+                "success": ev.success,
+                "ip_address": ev.ip_address,
+                "failure_reason": ev.failure_reason,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+            for ev in events
+        ],
+    }
+
+
+@app.put("/api/settings/security")
+def update_settings_security(
+    data: SettingsSecurityIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    s = _get_or_create_settings(db, b)
+    s.session_timeout_minutes = data.session_timeout_minutes
+    s.two_factor_ready = data.two_factor_ready
+    s.recovery_email = data.recovery_email
+    log_audit(db, b.id, actor, "SETTINGS_SECURITY_UPDATED", "BUSINESS_SETTINGS", b.id, "Updated security & session configuration", new_values=data.model_dump())
+    db.commit()
+    return {"saved": True}
+
+
+@app.post("/api/settings/data/backup")
+def create_data_backup(
+    data: BackupRequestIn,
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    filename, content, encrypted, checksum = export_business_backup(db, b, passphrase=data.passphrase)
+    log_audit(db, b.id, actor, "DATA_BACKUP_CREATED", "BACKUP", b.id, f"Downloaded {'encrypted ' if encrypted else ''}backup ({checksum[:12]})", commit=True)
+    return Response(
+        content,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/settings/data/restore")
+async def restore_data_backup(
+    file: UploadFile = File(...),
+    confirm: bool = Form(False),
+    passphrase: str = Form(""),
+    actor: User = Depends(require_roles(UserRole.OWNER)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    if not confirm:
+        raise HTTPException(422, "Confirmation flag is required before restoring backup data")
+    content = await file.read()
+    if len(content) > 25 * 1024 * 1024:
+        raise HTTPException(422, "Backup file exceeds 25 MB limit")
+    result = restore_business_backup(db, b, content, passphrase=passphrase or None)
+    log_audit(db, b.id, actor, "DATA_BACKUP_RESTORED", "BACKUP", b.id, f"Restored master data from backup ({file.filename})", new_values=result, commit=True)
+    return result
+
+
+@app.get("/api/settings/data/export/{kind}")
+def export_data_csv(
+    kind: str,
+    actor: User = Depends(current_user),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    k = kind.lower().strip()
+    if k == "invoices":
+        csv_text = export_invoices_csv(db, b.id)
+    elif k == "customers":
+        csv_text = export_customers_csv(db, b.id)
+    elif k == "payments":
+        csv_text = export_payments_csv(db, b.id)
+    else:
+        raise HTTPException(422, "Export kind must be invoices, customers, or payments")
+    log_audit(db, b.id, actor, "DATA_EXPORTED", k.upper(), None, f"Exported {k} CSV", commit=True)
+    return Response(csv_text, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{k}-export.csv"'})
+
+
+@app.post("/api/settings/data/import/customers")
+async def import_customers_endpoint(
+    file: UploadFile = File(...),
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    raw = await file.read()
+    try:
+        text_data = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(422, "CSV must be UTF-8 encoded")
+    res = import_customers_csv(db, b.id, text_data)
+    log_audit(db, b.id, actor, "DATA_IMPORTED", "CUSTOMER", None, f"Imported customers CSV: {res['created']} created, {res['skipped']} skipped", commit=True)
+    return res
+
+
+@app.post("/api/settings/data/import/products")
+async def import_products_endpoint(
+    file: UploadFile = File(...),
+    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    raw = await file.read()
+    try:
+        text_data = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(422, "CSV must be UTF-8 encoded")
+    res = import_products_csv(db, b.id, text_data)
+    log_audit(db, b.id, actor, "DATA_IMPORTED", "PRODUCT", None, f"Imported products CSV: {res['created']} created, {res['skipped']} skipped", commit=True)
+    return res
+
+
+@app.get("/api/settings/audit-logs")
+def list_audit_logs(
+    entity_type: str = "",
+    action: str = "",
+    page: int = Query(1, ge=1),
+    page_size: int = Query(30, ge=5, le=100),
+    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
+    aq = db.query(AuditLog).filter_by(business_id=b.id)
+    if entity_type.strip():
+        aq = aq.filter(AuditLog.entity_type == entity_type.strip().upper())
+    if action.strip():
+        aq = aq.filter(AuditLog.action.ilike(f"%{action.strip()}%"))
+    total = aq.count()
+    rows = aq.order_by(AuditLog.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": [
+            {
+                "id": r.id,
+                "user_id": r.user_id,
+                "user_email": r.user_email,
+                "action": r.action,
+                "entity_type": r.entity_type,
+                "entity_id": r.entity_id,
+                "details": r.details,
+                "previous_values": r.previous_values,
+                "new_values": r.new_values,
+                "ip_address": r.ip_address,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
