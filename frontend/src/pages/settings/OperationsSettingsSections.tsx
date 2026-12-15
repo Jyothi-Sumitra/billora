@@ -16,7 +16,7 @@ export function NotificationsSettingsSection({ bundle, onSaved, onDirtyChange }:
   const [form, setForm] = useState(bundle.notifications);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canEdit = bundle.user.role === 'OWNER' || bundle.user.role === 'ADMIN';
+  const canEdit = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   useEffect(() => {
     setForm(bundle.notifications);
@@ -123,7 +123,7 @@ export function AppearanceSettingsSection({ bundle, onSaved, onDirtyChange }: Ba
   const [themeMode, setThemeMode] = useState<'light' | 'dark'>(bundle.appearance?.theme_mode === 'dark' ? 'dark' : 'light');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canEdit = bundle.user.role !== 'VIEWER';
+  const canEdit = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   useEffect(() => {
     const mode = bundle.appearance?.theme_mode === 'dark' ? 'dark' : 'light';
@@ -160,7 +160,7 @@ export function AppearanceSettingsSection({ bundle, onSaved, onDirtyChange }: Ba
       <h2 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
         <Palette size={18} /> Appearance &amp; Theme Mode
       </h2>
-      <p className="muted-note">Choose your preferred display theme for Solution Ultimate.</p>
+      <p className="muted-note">Choose your preferred display theme for Jobills.</p>
       {msg && <p className="notice">{msg}</p>}
       {err && <p className="error">{err}</p>}
 
@@ -210,7 +210,7 @@ export function SecuritySettingsSection({ bundle, onSaved, onDirtyChange }: Base
   const [sendingLink, setSendingLink] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canAdminSec = bundle.user.role === 'OWNER' || bundle.user.role === 'ADMIN';
+  const canAdminSec = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   const loadSec = () => {
     api<typeof sec>('/api/settings/security').then(setSec).catch((e) => setErr(e.message));
@@ -372,8 +372,8 @@ export function DataManagementSection({ bundle, onSaved }: BaseProps) {
   const [integrity, setIntegrity] = useState<any>(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const isOwner = bundle.user.role === 'OWNER';
-  const canBackup = isOwner || bundle.user.role === 'ADMIN';
+  const isOwner = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
+  const canBackup = isOwner;
 
   useEffect(() => {
     setBackups(bundle.data.backups || []);
@@ -383,7 +383,7 @@ export function DataManagementSection({ bundle, onSaved }: BaseProps) {
     setMsg('');
     setErr('');
     try {
-      await downloadPostBlob('/api/settings/data/backup', { passphrase: passphrase || null }, 'solution-ultimate-backup.json');
+      await downloadPostBlob('/api/settings/data/backup', { passphrase: passphrase || null }, 'jobills-backup.json');
       setMsg(passphrase ? 'Encrypted snapshot saved to PostgreSQL and downloaded.' : 'SHA-256 verified snapshot saved to PostgreSQL and downloaded.');
       await onSaved();
     } catch (e) {
@@ -559,7 +559,7 @@ export function AuditLogsSection({ bundle }: { bundle: SettingsBundle }) {
   const [page, setPage] = useState(1);
   const [err, setErr] = useState('');
 
-  const canView = ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(bundle.user.role);
+  const canView = ['DEVELOPER', 'ADMIN'].includes(bundle.user.role);
 
   useEffect(() => {
     if (!canView) return;
@@ -574,7 +574,7 @@ export function AuditLogsSection({ bundle }: { bundle: SettingsBundle }) {
   if (!canView) {
     return (
       <div className="card">
-        <p className="muted-note">Audit logs are restricted to Owner, Admin, and Accountant roles.</p>
+        <p className="muted-note">Audit logs are restricted to Developer and Admin accounts.</p>
       </div>
     );
   }
@@ -645,8 +645,8 @@ export function AboutSupportSection({ bundle }: { bundle: SettingsBundle }) {
 
   const isGoogle = bundle.user.auth_provider === 'google';
 
-  const helpMailto = `mailto:${supportEmail}?subject=${encodeURIComponent(`[Solution Ultimate Help] ${bundle.profile.name}`)}&body=${encodeURIComponent(`Business: ${bundle.profile.name}\nUser: ${bundle.user.email}\n\nHow can we help?\n`)}`;
-  const bugMailto = `mailto:${supportEmail}?subject=${encodeURIComponent(`[Solution Ultimate Bug Report] ${bundle.profile.name}`)}&body=${encodeURIComponent(`Business: ${bundle.profile.name}\nUser: ${bundle.user.email}\nApp Version: v0.2.0\n\nDescribe the issue:\n`)}`;
+  const helpMailto = `mailto:${supportEmail}?subject=${encodeURIComponent(`[Jobills Help] ${bundle.profile.name}`)}&body=${encodeURIComponent(`Business: ${bundle.profile.name}\nUser: ${bundle.user.email}\n\nHow can we help?\n`)}`;
+  const bugMailto = `mailto:${supportEmail}?subject=${encodeURIComponent(`[Jobills Bug Report] ${bundle.profile.name}`)}&body=${encodeURIComponent(`Business: ${bundle.profile.name}\nUser: ${bundle.user.email}\nApp Version: v0.2.0\n\nDescribe the issue:\n`)}`;
 
   const executeDelete = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -675,7 +675,7 @@ export function AboutSupportSection({ bundle }: { bundle: SettingsBundle }) {
       <div className="grid">
         <div className="card">
           <h2 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Info size={18} /> Solution Ultimate
+            <Info size={18} /> Jobills
           </h2>
           <p><strong>Invoice &amp; Billing System</strong> · Release v0.2.0</p>
           <p className="muted-note">Built with dual-database separation (Developer Registry DB + isolated Customer/Invoice/Product DB), verified OTP &amp; Google sign-in, and immutable GST ledger records.</p>
@@ -854,7 +854,7 @@ export function FeedbackSettingsSection({ bundle }: { bundle: SettingsBundle }) 
         <h2 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
           <MessageSquare size={18} /> Share Feedback with the Developer
         </h2>
-        <p className="muted-note">Tell us how Solution Ultimate works for {bundle.profile.name} or suggest improvements.</p>
+        <p className="muted-note">Tell us how Jobills works for {bundle.profile.name} or suggest improvements.</p>
         {notice && <p className="notice">{notice}</p>}
         {err && <p className="error">{err}</p>}
         <div className="item">
@@ -900,6 +900,226 @@ export function FeedbackSettingsSection({ bundle }: { bundle: SettingsBundle }) 
           ))}
         </ul>
       </div>
+    </div>
+  );
+}
+
+/* 10. Developer Portal (All Businesses & Users) */
+export function DeveloperPortalSection() {
+  const nav = useNavigate();
+  const [data, setData] = useState<{
+    businesses: {
+      id: number;
+      name: string;
+      gstin: string | null;
+      state: string;
+      active: boolean;
+      owner_email: string;
+      invoice_count: number;
+      customer_count: number;
+      product_count: number;
+      created_at: string | null;
+    }[];
+    users: {
+      id: number;
+      email: string;
+      full_name: string;
+      role: string;
+      business_id: number | null;
+      auth_provider: string;
+      active: boolean;
+      last_login_at: string | null;
+    }[];
+    feedback: {
+      id: number;
+      business_name: string;
+      user_email: string;
+      category: string;
+      rating: number;
+      subject: string;
+      message: string;
+      created_at: string | null;
+    }[];
+  } | null>(null);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const load = async () => {
+    try {
+      const res = await api<typeof data>('/api/developer/accounts');
+      setData(res);
+      setErr('');
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const openBusiness = (b: { id: number; name: string }) => {
+    localStorage.setItem('dev_business_id', String(b.id));
+    localStorage.setItem('dev_business_name', b.name);
+    nav('/dashboard');
+    window.location.reload();
+  };
+
+  const toggleUserActive = async (userId: number) => {
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<{ id: number; active: boolean }>(`/api/developer/users/${userId}/toggle-active`, { method: 'POST' });
+      setMsg(`User #${res.id} is now ${res.active ? 'Active' : 'Disabled'}.`);
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {msg && <p className="notice">{msg}</p>}
+      {err && <p className="error">{err}</p>}
+
+      <div className="card">
+        <div className="card-head-row">
+          <div>
+            <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Shield size={18} /> Developer Control Center — Registered Businesses ({data?.businesses.length ?? 0})
+            </h2>
+            <p className="muted-note" style={{ marginTop: 4 }}>
+              As Developer, you can inspect and open any registered business account across Jobills.
+            </p>
+          </div>
+          {localStorage.getItem('dev_business_id') && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ width: 'auto', margin: 0 }}
+              onClick={() => {
+                localStorage.removeItem('dev_business_id');
+                localStorage.removeItem('dev_business_name');
+                window.location.reload();
+              }}
+            >
+              Clear Active Selection
+            </button>
+          )}
+        </div>
+        <div style={{ overflowX: 'auto' }}>
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Business Name</th>
+                <th>Owner Email</th>
+                <th>GSTIN / State</th>
+                <th>Invoices / Customers / Products</th>
+                <th>Status</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.businesses || []).map((b) => (
+                <tr key={b.id}>
+                  <td>#{b.id}</td>
+                  <td><strong>{b.name}</strong></td>
+                  <td>{b.owner_email}</td>
+                  <td>{b.gstin || 'Unregistered'} · {b.state}</td>
+                  <td>{b.invoice_count} inv / {b.customer_count} cust / {b.product_count} prod</td>
+                  <td>
+                    <span className={`badge ${b.active ? 'badge-paid' : 'badge-muted'}`}>
+                      {b.active ? 'Active' : 'Disabled'}
+                    </span>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="primary"
+                      style={{ width: 'auto', margin: 0, padding: '6px 12px' }}
+                      onClick={() => openBusiness(b)}
+                    >
+                      Open Account
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {data && data.businesses.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="muted-note">No businesses registered yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card">
+        <h2 style={{ marginTop: 0 }}>All Platform Users ({data?.users.length ?? 0})</h2>
+        <div style={{ overflowX: 'auto' }}>
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Name</th>
+                <th>Email</th>
+                <th>Role</th>
+                <th>Business ID</th>
+                <th>Status</th>
+                <th>Last Login</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.users || []).map((u) => (
+                <tr key={u.id}>
+                  <td>#{u.id}</td>
+                  <td><strong>{u.full_name}</strong></td>
+                  <td>{u.email}</td>
+                  <td><span className="badge badge-invoice">{u.role}</span></td>
+                  <td>{u.business_id ? `#${u.business_id}` : '-'}</td>
+                  <td>
+                    <span className={`badge ${u.active ? 'badge-paid' : 'badge-muted'}`}>
+                      {u.active ? 'Active' : 'Disabled'}
+                    </span>
+                  </td>
+                  <td>{u.last_login_at ? new Date(u.last_login_at).toLocaleString('en-IN') : 'Never'}</td>
+                  <td>
+                    {u.role !== 'DEVELOPER' && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
+                        onClick={() => void toggleUserActive(u.id)}
+                      >
+                        {u.active ? 'Disable' : 'Enable'}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {data && data.feedback.length > 0 && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>User Feedback ({data.feedback.length})</h2>
+          <ul className="clean-list" style={{ marginTop: 0 }}>
+            {data.feedback.map((f) => (
+              <li key={f.id} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+                  <strong>{f.subject} — {f.business_name} ({f.user_email})</strong>
+                  <span className="badge badge-invoice">{f.category} · {f.rating}/5</span>
+                </div>
+                <small className="muted-note">{f.message}</small>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

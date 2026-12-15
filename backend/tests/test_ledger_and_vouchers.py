@@ -843,105 +843,139 @@ def test_categorized_invoice_history_filters(test_ctx):
 
 def test_user_management_auth_and_rbac(test_ctx):
     client, _ = test_ctx
-    h_owner = _setup_business(client, "owner1@jk.com", "RBAC Biz 1")
-    h_other_owner = _setup_business(client, "owner2@jk.com", "RBAC Biz 2")
+    h_admin = _setup_business(client, "owner1@jk.com", "RBAC Biz 1")
+    h_other_admin = _setup_business(client, "owner2@jk.com", "RBAC Biz 2")
+    assert client.get("/api/auth/me", headers=h_admin).json()["role"] == "ADMIN"
 
     # Weak password rejected on user creation
     weak = client.post(
         "/api/users",
-        headers=h_owner,
-        json={"email": "weak@jk.com", "full_name": "Weak", "password": "abc", "role": "STAFF"},
+        headers=h_admin,
+        json={"email": "weak@jk.com", "full_name": "Weak", "password": "abc", "role": "ACCOUNTANT"},
     )
     assert weak.status_code == 422
 
-    # Cannot create another OWNER
-    second_owner = client.post(
+    # Admin cannot create DEVELOPER or another ADMIN
+    assert client.post(
         "/api/users",
-        headers=h_owner,
-        json={"email": "owner_dup@jk.com", "full_name": "Dup", "password": "Password123!", "role": "OWNER"},
-    )
-    assert second_owner.status_code == 403
-
-    # Owner creates STAFF and VIEWER in DB
-    r_staff = client.post(
+        headers=h_admin,
+        json={"email": "dev_dup@jk.com", "full_name": "Dup", "password": "Password123!", "role": "DEVELOPER"},
+    ).status_code == 403
+    assert client.post(
         "/api/users",
-        headers=h_owner,
-        json={"email": "staff1@jk.com", "full_name": "Staff One", "password": "StaffPass123", "role": "STAFF"},
-    )
-    assert r_staff.status_code == 200, r_staff.text
-    staff_id = r_staff.json()["id"]
+        headers=h_admin,
+        json={"email": "admin_dup@jk.com", "full_name": "Dup2", "password": "Password123!", "role": "ADMIN"},
+    ).status_code == 403
 
-    r_viewer = client.post(
+    # Admin creates ACCOUNTANT (Manager)
+    r_mgr = client.post(
         "/api/users",
-        headers=h_owner,
-        json={"email": "viewer1@jk.com", "full_name": "Viewer One", "password": "ViewerPass123", "role": "VIEWER"},
+        headers=h_admin,
+        json={"email": "manager1@jk.com", "full_name": "Manager One", "password": "ManagerPass123", "role": "ACCOUNTANT"},
     )
-    assert r_viewer.status_code == 200, r_viewer.text
-    viewer_id = r_viewer.json()["id"]
+    assert r_mgr.status_code == 200, r_mgr.text
+    mgr_id = r_mgr.json()["id"]
 
-    users_list = client.get("/api/users", headers=h_owner).json()
-    assert {u["email"] for u in users_list} == {"owner1@jk.com", "staff1@jk.com", "viewer1@jk.com"}
+    users_list = client.get("/api/users", headers=h_admin).json()
+    assert {u["email"] for u in users_list} == {"owner1@jk.com", "manager1@jk.com"}
 
-    # Login as STAFF -> allowed to create customer, blocked (403) from payments & user management
-    tok_staff = client.post(
+    # Login as ACCOUNTANT -> allowed ONLY to create & check invoices, blocked (403) everywhere else
+    tok_mgr = client.post(
         "/api/auth/login",
-        data={"username": "staff1@jk.com", "password": "StaffPass123"},
+        data={"username": "manager1@jk.com", "password": "ManagerPass123"},
     ).json()["access_token"]
-    h_staff = {"Authorization": f"Bearer {tok_staff}"}
-    assert client.get("/api/auth/me", headers=h_staff).json()["role"] == "STAFF"
-    c_staff = client.post(
-        "/api/customers",
-        headers=h_staff,
-        json={"company_name": "Staff Cust", "billing_address": "MG Road", "state": "AP", "state_code": "37"},
+    h_mgr = {"Authorization": f"Bearer {tok_mgr}"}
+    assert client.get("/api/auth/me", headers=h_mgr).json()["role"] == "ACCOUNTANT"
+
+    # Admin prepares a customer and product so Manager can create an invoice
+    cust_id = _create_customer(client, h_admin, "Mgr Party")["id"]
+    prod_id = _create_product(client, h_admin, "Mgr Item")["id"]
+    assert client.get("/api/invoices", headers=h_mgr).status_code == 200
+    assert client.get("/api/customers", headers=h_mgr).status_code == 200
+    assert client.get("/api/products", headers=h_mgr).status_code == 200
+    inv_create = client.post(
+        "/api/invoices",
+        headers=h_mgr,
+        json={
+            "customer_id": cust_id,
+            "invoice_date": "2026-06-15",
+            "issue": True,
+            "items": [{"product_id": prod_id, "quantity": 1, "rate": 500, "gst_rate": 18}],
+        },
     )
-    assert c_staff.status_code == 200
-    assert client.get("/api/users", headers=h_staff).status_code == 403
+    assert inv_create.status_code == 200, inv_create.text
+
+    # Manager blocked from Dashboard, Party Ledger, Customer/Product writes, Payments, Users, and Settings
+    assert client.get("/api/dashboard", headers=h_mgr).status_code == 403
+    assert client.get(f"/api/customers/{cust_id}/ledger", headers=h_mgr).status_code == 403
+    assert client.post(
+        "/api/customers",
+        headers=h_mgr,
+        json={"company_name": "Blocked Cust", "billing_address": "Road", "state": "AP", "state_code": "37"},
+    ).status_code == 403
+    assert client.post(
+        "/api/products",
+        headers=h_mgr,
+        json={"name": "Blocked Prod", "unit": "Nos", "default_rate": 100, "gst_rate": 18},
+    ).status_code == 403
+    assert client.get("/api/users", headers=h_mgr).status_code == 403
+    assert client.get("/api/settings/all", headers=h_mgr).status_code == 403
     assert client.post(
         "/api/voucher-series",
-        headers=h_staff,
+        headers=h_mgr,
         json={"series_kind": "INVOICE", "prefix": "X", "financial_year": "26-27", "starting_number": 1, "padding": 0, "active": True},
     ).status_code == 403
 
-    # Login as VIEWER -> read allowed, writes blocked (403)
-    tok_viewer = client.post(
-        "/api/auth/login",
-        data={"username": "viewer1@jk.com", "password": "ViewerPass123"},
-    ).json()["access_token"]
-    h_viewer = {"Authorization": f"Bearer {tok_viewer}"}
-    assert client.get("/api/invoices", headers=h_viewer).status_code == 200
+    # Developer account gets DEVELOPER role and can inspect all businesses via /api/developer/accounts and X-Business-Id
+    dev_email = "jyothisumitravaddi@gmail.com"
     assert client.post(
-        "/api/customers",
-        headers=h_viewer,
-        json={"company_name": "Blocked", "billing_address": "Road", "state": "AP", "state_code": "37"},
-    ).status_code == 403
+        "/api/auth/register/request-otp",
+        json={"email": dev_email, "password": "DevPassword123!", "full_name": "Dev Owner"},
+    ).status_code == 200
+    dev_mail = [m for m in client._sent_emails if m["to"] == dev_email][-1]  # type: ignore[attr-defined]
+    dev_otp = re.search(r"\b(\d{6})\b", dev_mail["text"]).group(1)
+    dev_tok = client.post("/api/auth/register/verify-otp", json={"email": dev_email, "otp": dev_otp}).json()["access_token"]
+    h_dev = {"Authorization": f"Bearer {dev_tok}"}
+    assert client.get("/api/auth/me", headers=h_dev).json()["role"] == "DEVELOPER"
+    dev_accounts = client.get("/api/developer/accounts", headers=h_dev)
+    assert dev_accounts.status_code == 200
+    biz_ids = [b["id"] for b in dev_accounts.json()["businesses"]]
+    assert len(biz_ids) >= 2
+    assert client.get("/api/invoices", headers={**h_dev, "X-Business-Id": str(biz_ids[0])}).status_code == 200
+    # Regular Admin cannot inspect another business via X-Business-Id or /api/developer/accounts
+    assert client.get("/api/developer/accounts", headers=h_admin).status_code == 403
+    assert client.get("/api/invoices", headers={**h_other_admin, "X-Business-Id": str(biz_ids[-1])}).status_code == 403
 
-    # Cross-business isolation: owner2 cannot see or modify owner1's staff
-    biz2_users = client.get("/api/users", headers=h_other_owner).json()
-    assert all(u["email"] != "staff1@jk.com" for u in biz2_users)
+    # Cross-business isolation: other_admin cannot see or modify admin1's manager
+    biz2_users = client.get("/api/users", headers=h_other_admin).json()
+    assert all(u["email"] != "manager1@jk.com" for u in biz2_users)
     assert client.put(
-        f"/api/users/{staff_id}",
-        headers=h_other_owner,
+        f"/api/users/{mgr_id}",
+        headers=h_other_admin,
         json={"active": False},
     ).status_code == 404
 
-    # Deactivating viewer immediately invalidates existing JWT & prevents login
-    assert client.put(f"/api/users/{viewer_id}", headers=h_owner, json={"active": False}).status_code == 200
-    assert client.get("/api/invoices", headers=h_viewer).status_code == 401
+    # Deactivating manager immediately invalidates existing JWT & prevents login
+    assert client.put(f"/api/users/{mgr_id}", headers=h_admin, json={"active": False}).status_code == 200
+    assert client.get("/api/invoices", headers=h_mgr).status_code == 401
     assert client.post(
         "/api/auth/login",
-        data={"username": "viewer1@jk.com", "password": "ViewerPass123"},
+        data={"username": "manager1@jk.com", "password": "ManagerPass123"},
     ).status_code == 403
 
-    # Changing own password rotates token_version cleanly
+    # Re-enable manager and check changing own password rotates token_version cleanly
+    assert client.put(f"/api/users/{mgr_id}", headers=h_admin, json={"active": True}).status_code == 200
+    tok_mgr2 = client.post("/api/auth/login", data={"username": "manager1@jk.com", "password": "ManagerPass123"}).json()["access_token"]
+    h_mgr2 = {"Authorization": f"Bearer {tok_mgr2}"}
     cp = client.post(
         "/api/auth/change-password",
-        headers=h_staff,
-        json={"current_password": "StaffPass123", "new_password": "StaffNewPass456"},
+        headers=h_mgr2,
+        json={"current_password": "ManagerPass123", "new_password": "ManagerNewPass456"},
     )
     assert cp.status_code == 200
-    new_tok_staff = cp.json()["access_token"]
-    assert client.get("/api/auth/me", headers=h_staff).status_code == 401
-    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_tok_staff}"}).status_code == 200
+    new_tok_mgr = cp.json()["access_token"]
+    assert client.get("/api/auth/me", headers=h_mgr2).status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_tok_mgr}"}).status_code == 200
 
 
 def test_settings_profile_validation_assets_and_isolation(test_ctx):
@@ -1007,23 +1041,23 @@ def test_settings_profile_validation_assets_and_isolation(test_ctx):
     ).status_code == 200
     assert client.get("/api/settings/signature", headers=h1).status_code == 200
 
-    # Create STAFF user and confirm sensitive bank account number is masked in GET /api/settings/all
+    # Create ACCOUNTANT (Manager) user and confirm settings endpoints return 403 while Admin sees full profile
+    admin_view = client.get("/api/settings/all", headers=h1).json()
+    assert admin_view["profile"]["account_number"] == "38231703395"
     client.post(
         "/api/users",
         headers=h1,
-        json={"email": "staff_set@jk.com", "full_name": "Staff", "password": "StaffPass123", "role": "STAFF"},
+        json={"email": "mgr_set@jk.com", "full_name": "Manager", "password": "ManagerPass123", "role": "ACCOUNTANT"},
     )
-    tok_staff = client.post(
+    tok_mgr = client.post(
         "/api/auth/login",
-        data={"username": "staff_set@jk.com", "password": "StaffPass123"},
+        data={"username": "mgr_set@jk.com", "password": "ManagerPass123"},
     ).json()["access_token"]
-    h_staff = {"Authorization": f"Bearer {tok_staff}"}
-    staff_view = client.get("/api/settings/all", headers=h_staff).json()
-    assert staff_view["profile"]["account_number"] == "*******3395"
-    # Staff cannot update business profile settings
+    h_mgr = {"Authorization": f"Bearer {tok_mgr}"}
+    assert client.get("/api/settings/all", headers=h_mgr).status_code == 403
     assert client.put(
         "/api/settings/profile",
-        headers=h_staff,
+        headers=h_mgr,
         json={"name": "Hijack", "address": "X", "state": "AP", "state_code": "37"},
     ).status_code == 403
 

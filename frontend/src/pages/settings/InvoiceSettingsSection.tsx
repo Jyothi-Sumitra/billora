@@ -29,7 +29,7 @@ export function InvoiceSettingsSection({ bundle, fys, series, onSaved, onDirtyCh
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  const canEdit = bundle.user.role === 'OWNER' || bundle.user.role === 'ADMIN';
+  const canEdit = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   useEffect(() => {
     setForm(bundle.invoice);
@@ -115,7 +115,7 @@ export function InvoiceSettingsSection({ bundle, fys, series, onSaved, onDirtyCh
     try {
       const d = await api<{ uploaded: boolean; filename: string | null; mode: string }>('/api/business/template', { method: 'DELETE' });
       setTmpl(d);
-      setMsg('Reverted to Solution Ultimate default PDF invoice layout.');
+      setMsg('Reverted to Jobills default PDF invoice layout.');
       await onSaved();
     } catch (e) {
       setErr((e as Error).message);
@@ -254,7 +254,7 @@ export function InvoiceSettingsSection({ bundle, fys, series, onSaved, onDirtyCh
           <p className="muted-note">
             {tmpl.uploaded
               ? `Active custom PDF template: ${tmpl.filename}`
-              : 'Using Solution Ultimate built-in A4 Tax Invoice layout.'}
+              : 'Using Jobills built-in A4 Tax Invoice layout.'}
           </p>
           {canEdit && (
             <form onSubmit={uploadTemplate}>

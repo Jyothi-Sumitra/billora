@@ -1,4 +1,4 @@
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
@@ -36,10 +36,25 @@ def current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_
     return user
 
 
-def current_business(user: User = Depends(current_user), db: Session = Depends(get_db)) -> Business:
+def current_business(
+    x_business_id: int | None = Header(default=None, alias="X-Business-Id"),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Business:
+    if x_business_id is not None:
+        own_biz_id = user.business_id or db.query(Business.id).filter_by(owner_id=user.id).scalar()
+        if user.role != UserRole.DEVELOPER and x_business_id != own_biz_id:
+            raise HTTPException(status_code=403, detail="Only the Developer can access other accounts")
+        business = db.get(Business, x_business_id)
+        if not business:
+            raise HTTPException(status_code=404, detail="Selected business account not found")
+        return business
+
     business = db.get(Business, user.business_id) if user.business_id else None
     if not business:
         business = db.query(Business).filter_by(owner_id=user.id).first()
+    if not business and user.role == UserRole.DEVELOPER:
+        business = db.query(Business).filter(Business.deleted_at.is_(None)).order_by(Business.id.asc()).first()
     if not business:
         raise HTTPException(status_code=404, detail="Business configuration is required")
     return business

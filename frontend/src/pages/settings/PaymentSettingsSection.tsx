@@ -25,7 +25,7 @@ export function PaymentSettingsSection({ bundle, fys, series, onSaved, onDirtyCh
   });
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canEdit = ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(bundle.user.role);
+  const canEdit = ['DEVELOPER', 'ADMIN'].includes(bundle.user.role);
 
   useEffect(() => {
     setForm(bundle.payment);

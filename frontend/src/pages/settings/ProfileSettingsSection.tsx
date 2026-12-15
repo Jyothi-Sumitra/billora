@@ -20,7 +20,7 @@ export function ProfileSettingsSection({ bundle, onSaved, onDirtyChange }: Props
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  const canEdit = bundle.user.role === 'OWNER' || bundle.user.role === 'ADMIN';
+  const canEdit = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   const loadAssets = async (hasLogo: boolean, hasSig: boolean) => {
     setLogoUrl(hasLogo ? await fetchProtectedImageUrl(`/api/settings/logo?t=${Date.now()}`) : null);

@@ -95,13 +95,22 @@ export function LoginPage() {
   const handleGoogleCredential = async (credential: string) => {
     setError('');
     try {
-      const d = await api<{ access_token: string; needs_business_setup?: boolean }>('/api/auth/google', {
+      localStorage.removeItem('dev_business_id');
+      localStorage.removeItem('dev_business_name');
+      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string }>('/api/auth/google', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ id_token: credential }),
       });
       localStorage.setItem('token', d.access_token);
-      nav(d.needs_business_setup ? '/onboarding' : '/dashboard');
+      if (d.role) localStorage.setItem('user_role', d.role);
+      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
+        nav('/settings/developer');
+      } else if (d.needs_business_setup) {
+        nav('/onboarding');
+      } else {
+        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -113,6 +122,8 @@ export function LoginPage() {
     setNotice('');
     setBusy(true);
     try {
+      localStorage.removeItem('dev_business_id');
+      localStorage.removeItem('dev_business_name');
       const body = new URLSearchParams({ username: email, password });
       const r = await fetch(API + '/api/auth/login', {
         method: 'POST',
@@ -122,7 +133,14 @@ export function LoginPage() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || 'Sign in failed');
       localStorage.setItem('token', d.access_token);
-      nav(d.needs_business_setup ? '/onboarding' : '/dashboard');
+      if (d.role) localStorage.setItem('user_role', d.role);
+      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
+        nav('/settings/developer');
+      } else if (d.needs_business_setup) {
+        nav('/onboarding');
+      } else {
+        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -153,8 +171,8 @@ export function LoginPage() {
   return (
     <div className="auth">
       <div className="card" style={{ width: 'min(420px, 92vw)', padding: 32 }}>
-        <h1 style={{ marginTop: 0 }}>Solution Ultimate</h1>
-        <p style={{ marginTop: 0 }}>Billora GST Invoicing &amp; Ledger Management</p>
+        <h1 style={{ marginTop: 0 }}>Jobills</h1>
+        <p style={{ marginTop: 0 }}>Jobills GST Invoicing &amp; Ledger Management</p>
 
         {error && <div className="error">{error}</div>}
         {notice && <p className="notice">{notice}</p>}
@@ -255,13 +273,16 @@ export function RegisterPage() {
     setError('');
     setBusy(true);
     try {
-      const res = await api<{ access_token: string }>('/api/auth/register/verify-otp', {
+      localStorage.removeItem('dev_business_id');
+      localStorage.removeItem('dev_business_name');
+      const res = await api<{ access_token: string; role?: string }>('/api/auth/register/verify-otp', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ email, otp }),
       });
       localStorage.setItem('token', res.access_token);
-      nav('/onboarding');
+      if (res.role) localStorage.setItem('user_role', res.role);
+      nav(res.role === 'DEVELOPER' ? '/settings/developer' : '/onboarding');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -272,13 +293,22 @@ export function RegisterPage() {
   const handleGoogle = async (credential: string) => {
     setError('');
     try {
-      const d = await api<{ access_token: string; needs_business_setup?: boolean }>('/api/auth/google', {
+      localStorage.removeItem('dev_business_id');
+      localStorage.removeItem('dev_business_name');
+      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string }>('/api/auth/google', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ id_token: credential }),
       });
       localStorage.setItem('token', d.access_token);
-      nav(d.needs_business_setup ? '/onboarding' : '/dashboard');
+      if (d.role) localStorage.setItem('user_role', d.role);
+      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
+        nav('/settings/developer');
+      } else if (d.needs_business_setup) {
+        nav('/onboarding');
+      } else {
+        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -381,7 +411,7 @@ export function OnboardingPage() {
     <div className="auth">
       <form className="card" style={{ width: 'min(520px, 94vw)', padding: 30 }} onSubmit={submit}>
         <h1 style={{ marginTop: 0 }}>Complete Business Setup</h1>
-        <p style={{ marginTop: 0 }}>Step 2 of 2: Enter your business profile and invoice numbering details to launch Solution Ultimate.</p>
+        <p style={{ marginTop: 0 }}>Step 2 of 2: Enter your business profile and invoice numbering details to launch Jobills.</p>
         {error && <div className="error">{error}</div>}
         <label>Business Name *<input required value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="e.g. JK Manufacturing Enterprises" /></label>
         <div className="item">
@@ -399,7 +429,7 @@ export function OnboardingPage() {
           <label>Starting Invoice No.<input required type="number" min={1} value={form.starting_invoice_number} onChange={(e) => set('starting_invoice_number', e.target.value)} /></label>
         </div>
         <button className="primary" type="submit" disabled={busy}>
-          {busy ? 'Creating Business...' : 'Launch Solution Ultimate'}
+          {busy ? 'Creating Business...' : 'Launch Jobills'}
         </button>
       </form>
     </div>

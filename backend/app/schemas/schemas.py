@@ -20,7 +20,7 @@ class UserCreateIn(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=1, max_length=150)
     password: str = Field(min_length=8)
-    role: UserRole = UserRole.STAFF
+    role: UserRole = UserRole.ACCOUNTANT
 
     @field_validator("password")
     @classmethod

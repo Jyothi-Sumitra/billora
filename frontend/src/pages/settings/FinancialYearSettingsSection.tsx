@@ -17,7 +17,7 @@ export function FinancialYearSettingsSection({ bundle, fys, onSaved, onDirtyChan
   const [form, setForm] = useState(bundle.financial_year);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canEdit = ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(bundle.user.role);
+  const canEdit = ['DEVELOPER', 'ADMIN'].includes(bundle.user.role);
 
   useEffect(() => {
     setForm(bundle.financial_year);

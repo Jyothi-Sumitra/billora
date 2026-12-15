@@ -142,17 +142,21 @@ from app.services.vouchers import configure_voucher_series
 def _ensure_postgres_user_columns() -> None:
     if engine.dialect.name != "postgresql":
         return
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.execute(text("DO $$ BEGIN CREATE TYPE userrole AS ENUM ('DEVELOPER', 'ADMIN', 'ACCOUNTANT'); EXCEPTION WHEN duplicate_object THEN null; END $$;"))
+        conn.execute(text("ALTER TYPE userrole ADD VALUE IF NOT EXISTS 'DEVELOPER'"))
     stmts = [
-        "DO $$ BEGIN CREATE TYPE userrole AS ENUM ('OWNER', 'ADMIN', 'ACCOUNTANT', 'STAFF', 'VIEWER'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES businesses(id);",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS role userrole NOT NULL DEFAULT 'OWNER';",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS role userrole NOT NULL DEFAULT 'ADMIN';",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id);",
         "CREATE INDEX IF NOT EXISTS ix_users_business_id ON users (business_id);",
         "ALTER TABLE invoice_templates ADD COLUMN IF NOT EXISTS template_bytes BYTEA;",
-        "UPDATE users u SET business_id = b.id, role = 'OWNER' FROM businesses b WHERE b.owner_id = u.id AND u.business_id IS NULL;",
+        "UPDATE users u SET business_id = b.id FROM businesses b WHERE b.owner_id = u.id AND u.business_id IS NULL;",
+        "UPDATE users SET role = 'ADMIN' WHERE role::text = 'OWNER';",
+        "UPDATE users SET role = 'ACCOUNTANT' WHERE role::text IN ('STAFF', 'VIEWER');",
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS website VARCHAR(255);",
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS registration_details TEXT;",
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS business_type VARCHAR(80) DEFAULT 'Manufacturing';",
@@ -312,7 +316,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Billora API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Jobills API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().origins,
@@ -412,11 +416,12 @@ def verify_register_otp(
         raise HTTPException(400, f"Incorrect verification code ({rec.max_attempts - rec.attempts} attempts left).")
 
     rec.consumed_at = now
+    assigned_role = UserRole.DEVELOPER if email in get_settings().developer_email_set else UserRole.ADMIN
     u = User(
         email=email,
         full_name=rec.full_name,
         password_hash=rec.password_hash,
-        role=UserRole.OWNER,
+        role=assigned_role,
         active=True,
         auth_provider="email",
         email_verified=True,
@@ -429,7 +434,8 @@ def verify_register_otp(
     _sync_platform_user(platform_db, u)
 
     token = create_access_token(str(u.id), u.token_version, u.role.value)
-    return {"access_token": token, "token_type": "bearer", "needs_business_setup": True}
+    needs_setup = False if u.role == UserRole.DEVELOPER else True
+    return {"access_token": token, "token_type": "bearer", "role": u.role.value, "needs_business_setup": needs_setup}
 
 
 @app.post("/api/auth/google")
@@ -449,17 +455,20 @@ def google_login(
         if not u.active:
             record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Account disabled")
             raise HTTPException(403, "User account has been deactivated.")
+        if email in get_settings().developer_email_set and u.role != UserRole.DEVELOPER:
+            u.role = UserRole.DEVELOPER
         if not u.google_sub:
             u.google_sub = info["google_sub"]
         u.email_verified = True
         u.last_login_at = datetime.now(timezone.utc)
         db.commit()
     else:
+        assigned_role = UserRole.DEVELOPER if email in get_settings().developer_email_set else UserRole.ADMIN
         u = User(
             email=email,
             full_name=info["full_name"],
             password_hash=hash_password(secrets.token_urlsafe(32)),
-            role=UserRole.OWNER,
+            role=assigned_role,
             active=True,
             auth_provider="google",
             email_verified=True,
@@ -474,8 +483,10 @@ def google_login(
     record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
     _sync_platform_user(platform_db, u)
     has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
+    if u.role == UserRole.DEVELOPER:
+        has_biz = True
     token = create_access_token(str(u.id), u.token_version, u.role.value)
-    return {"access_token": token, "token_type": "bearer", "needs_business_setup": not has_biz}
+    return {"access_token": token, "token_type": "bearer", "role": u.role.value, "needs_business_setup": not has_biz}
 
 
 @app.post("/api/auth/login")
@@ -545,15 +556,20 @@ def login(
         sec_state.lock_email_sent_at = None
         platform_db.commit()
 
+    if email in get_settings().developer_email_set and u.role != UserRole.DEVELOPER:
+        u.role = UserRole.DEVELOPER
     u.last_login_at = datetime.now(timezone.utc)
     db.commit()
     record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
     _sync_platform_user(platform_db, u)
 
     has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
+    if u.role == UserRole.DEVELOPER:
+        has_biz = True
     return {
         "access_token": create_access_token(str(u.id), u.token_version, u.role.value),
         "token_type": "bearer",
+        "role": u.role.value,
         "needs_business_setup": not has_biz,
     }
 
@@ -699,9 +715,21 @@ def logout_all_sessions(user: User = Depends(current_user), db: Session = Depend
     return {"logged_out_all": True}
 
 
-@app.get("/api/auth/me", response_model=UserOut)
-def auth_me(user: User = Depends(current_user)):
-    return user
+@app.get("/api/auth/me")
+def auth_me(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    b = db.get(Business, user.business_id) if user.business_id else db.query(Business).filter_by(owner_id=user.id).first()
+    theme_mode = b.settings.theme_mode if (b and b.settings) else "light"
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role.value,
+        "active": user.active,
+        "business_id": user.business_id,
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+        "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
+        "theme_mode": theme_mode,
+    }
 
 
 @app.post("/api/auth/change-password", response_model=TokenOut)
@@ -742,7 +770,8 @@ def create_business(
     db.add(b)
     db.flush()
     user.business_id = b.id
-    user.role = UserRole.OWNER
+    if user.role != UserRole.DEVELOPER:
+        user.role = UserRole.ADMIN
     fy = date_to_fy_short(date.today())
     prefix = (data.invoice_prefix or "GST").strip().upper()
     db.add(
@@ -801,25 +830,105 @@ def get_business(user: User = Depends(current_user), b: Business = Depends(curre
 
 
 def _assert_user_manage_allowed(actor: User, target: User, new_role: UserRole | None = None, new_active: bool | None = None) -> None:
-    if target.role == UserRole.OWNER:
-        if new_role is not None and new_role != UserRole.OWNER:
-            raise HTTPException(403, "Cannot change the OWNER role")
+    if target.role == UserRole.DEVELOPER:
+        if new_role is not None and new_role != UserRole.DEVELOPER:
+            raise HTTPException(403, "Cannot change the Developer role")
         if new_active is False:
-            raise HTTPException(403, "Cannot deactivate the OWNER account")
+            raise HTTPException(403, "Cannot deactivate the Developer account")
         if actor.id != target.id:
-            raise HTTPException(403, "Only the OWNER can manage the OWNER account")
-    if new_role == UserRole.OWNER and target.role != UserRole.OWNER:
-        raise HTTPException(403, "Cannot promote a user to OWNER")
+            raise HTTPException(403, "Only the Developer can manage the Developer account")
+    if new_role == UserRole.DEVELOPER and target.role != UserRole.DEVELOPER:
+        raise HTTPException(403, "Cannot promote a user to Developer")
     if actor.role == UserRole.ADMIN:
-        if target.role in (UserRole.OWNER, UserRole.ADMIN) and target.id != actor.id:
-            raise HTTPException(403, "ADMIN cannot modify OWNER or another ADMIN user")
+        if target.role in (UserRole.DEVELOPER, UserRole.ADMIN) and target.id != actor.id:
+            raise HTTPException(403, "Admin cannot modify Developer or another Business Owner")
         if new_role == UserRole.ADMIN and target.role != UserRole.ADMIN:
-            raise HTTPException(403, "Only OWNER can assign the ADMIN role")
+            raise HTTPException(403, "Only Developer can assign Admin role")
+
+
+@app.get("/api/developer/accounts")
+def developer_list_all_accounts(
+    _: User = Depends(require_roles(UserRole.DEVELOPER)),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    businesses = db.query(Business).order_by(Business.id.desc()).all()
+    inv_counts = dict(db.query(Invoice.business_id, func.count(Invoice.id)).group_by(Invoice.business_id).all())
+    cust_counts = dict(db.query(Customer.business_id, func.count(Customer.id)).group_by(Customer.business_id).all())
+    prod_counts = dict(db.query(Product.business_id, func.count(Product.id)).group_by(Product.business_id).all())
+    users = db.query(User).order_by(User.id.desc()).all()
+    feedback = platform_db.query(FeedbackEntry).order_by(FeedbackEntry.id.desc()).limit(50).all()
+    return {
+        "businesses": [
+            {
+                "id": b.id,
+                "name": b.name,
+                "gstin": b.gstin,
+                "state": b.state,
+                "business_type": b.business_type,
+                "active": b.active,
+                "deleted_at": b.deleted_at.isoformat() if b.deleted_at else None,
+                "owner_id": b.owner_id,
+                "owner_email": next((u.email for u in users if u.id == b.owner_id), "-"),
+                "invoice_count": int(inv_counts.get(b.id, 0)),
+                "customer_count": int(cust_counts.get(b.id, 0)),
+                "product_count": int(prod_counts.get(b.id, 0)),
+                "created_at": b.created_at.isoformat() if b.created_at else None,
+            }
+            for b in businesses
+        ],
+        "users": [
+            {
+                "id": u.id,
+                "email": u.email,
+                "full_name": u.full_name,
+                "role": u.role.value,
+                "business_id": u.business_id,
+                "auth_provider": u.auth_provider,
+                "active": u.active,
+                "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in users
+        ],
+        "feedback": [
+            {
+                "id": f.id,
+                "business_name": f.business_name,
+                "user_email": f.user_email,
+                "category": f.category,
+                "rating": f.rating,
+                "subject": f.subject,
+                "message": f.message,
+                "created_at": f.created_at.isoformat() if f.created_at else None,
+            }
+            for f in feedback
+        ],
+    }
+
+
+@app.post("/api/developer/users/{user_id}/toggle-active")
+def developer_toggle_user_active(
+    user_id: int,
+    actor: User = Depends(require_roles(UserRole.DEVELOPER)),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == actor.id:
+        raise HTTPException(400, "Cannot deactivate your own Developer account")
+    target.active = not target.active
+    target.token_version += 1
+    db.commit()
+    _sync_platform_user(platform_db, target)
+    return {"id": target.id, "active": target.active}
 
 
 @app.get("/api/users", response_model=list[UserOut])
 def list_users(
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -834,14 +943,15 @@ def list_users(
 @app.post("/api/users", response_model=UserOut)
 def create_user(
     data: UserCreateIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
-    if data.role == UserRole.OWNER:
-        raise HTTPException(403, "Cannot create another OWNER account")
-    if actor.role == UserRole.ADMIN and data.role == UserRole.ADMIN:
-        raise HTTPException(403, "Only OWNER can create ADMIN accounts")
+    if data.role == UserRole.DEVELOPER:
+        raise HTTPException(403, "Cannot create another Developer account")
+    if actor.role == UserRole.ADMIN and data.role != UserRole.ACCOUNTANT:
+        raise HTTPException(403, "Business Owner (Admin) can only create Accountant (Manager) accounts")
     email = data.email.strip().lower()
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(409, "Email already registered")
@@ -852,6 +962,8 @@ def create_user(
         business_id=b.id,
         role=data.role,
         active=True,
+        auth_provider="email",
+        email_verified=True,
         token_version=1,
         created_by=actor.id,
     )
@@ -860,6 +972,7 @@ def create_user(
     log_audit(db, b.id, actor, "USER_CREATED", "USER", u.id, f"Created user {u.email} with role {u.role.value}", new_values={"email": u.email, "role": u.role.value})
     db.commit()
     db.refresh(u)
+    _sync_platform_user(platform_db, u)
     return u
 
 
@@ -867,9 +980,10 @@ def create_user(
 def update_user(
     user_id: int,
     data: UserUpdateIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     target = (
         db.query(User)
@@ -896,6 +1010,7 @@ def update_user(
     log_audit(db, b.id, actor, "USER_UPDATED", "USER", target.id, f"Updated user {target.email}", new_values={"role": target.role.value, "active": target.active})
     db.commit()
     db.refresh(target)
+    _sync_platform_user(platform_db, target)
     return target
 
 
@@ -903,7 +1018,7 @@ def update_user(
 def reset_user_password(
     user_id: int,
     data: UserResetPasswordIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -929,6 +1044,7 @@ def dashboard(
     to_date: date | None = None,
     financial_year: str | None = None,
     chart_range: str = "fy",
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -963,7 +1079,7 @@ def list_voucher_series(b: Business = Depends(current_business), db: Session = D
 @app.post("/api/voucher-series", response_model=VoucherSeriesOut)
 def upsert_voucher_series(
     data: VoucherSeriesIn,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -980,15 +1096,19 @@ def upsert_voucher_series(
 
 
 @app.get("/api/business/template")
-def get_template(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def get_template(
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     t = db.get(InvoiceTemplate, b.id)
-    return {"uploaded": bool(t), "filename": t.original_filename if t else None, "mode": "custom" if t else "billora-default"}
+    return {"uploaded": bool(t), "filename": t.original_filename if t else None, "mode": "custom" if t else "jobills-default"}
 
 
 @app.post("/api/business/template")
 async def upload_template(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1027,7 +1147,7 @@ async def upload_template(
 
 @app.delete("/api/business/template")
 def delete_template(
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1036,7 +1156,7 @@ def delete_template(
         db.delete(existing)
         log_audit(db, b.id, actor, "TEMPLATE_REMOVED", "INVOICE_TEMPLATE", b.id, "Reverted to default invoice template")
         db.commit()
-    return {"uploaded": False, "filename": None, "mode": "billora-default"}
+    return {"uploaded": False, "filename": None, "mode": "jobills-default"}
 
 
 @app.get("/api/products", response_model=list[ProductOut])
@@ -1047,7 +1167,7 @@ def products(q: str = "", b: Business = Depends(current_business), db: Session =
 @app.post("/api/products", response_model=ProductOut)
 def add_product(
     data: ProductIn,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1062,7 +1182,7 @@ def add_product(
 def update_product(
     product_id: int,
     data: ProductIn,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1124,7 +1244,7 @@ def customers(
 @app.post("/api/customers", response_model=CustomerOut)
 def add_customer(
     data: CustomerIn,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1142,7 +1262,7 @@ def add_customer(
 def update_customer(
     customer_id: int,
     data: CustomerIn,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1163,7 +1283,7 @@ def update_customer(
 @app.post("/api/customers/{customer_id}/deactivate", response_model=CustomerOut)
 def deactivate_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1180,7 +1300,7 @@ def deactivate_customer(
 @app.post("/api/customers/{customer_id}/activate", response_model=CustomerOut)
 def activate_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1197,7 +1317,7 @@ def activate_customer(
 @app.delete("/api/customers/{customer_id}")
 def delete_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1227,7 +1347,7 @@ def delete_customer(
 def set_opening_balance(
     customer_id: int,
     data: OpeningBalanceIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1247,7 +1367,7 @@ def set_opening_balance(
 def add_adjustment(
     customer_id: int,
     data: FinancialAdjustmentIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1281,6 +1401,7 @@ def customer_ledger(
     transaction_type: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=500),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1306,6 +1427,7 @@ def customer_statement_pdf(
     financial_year: str | None = None,
     voucher_type: str | None = None,
     transaction_type: str | None = None,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1334,6 +1456,7 @@ def customer_statement_csv(
     financial_year: str | None = None,
     voucher_type: str | None = None,
     transaction_type: str | None = None,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1355,7 +1478,12 @@ def customer_statement_csv(
 
 
 @app.get("/api/customers/{customer_id}/outstanding-invoices")
-def customer_outstanding_invoices(customer_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def customer_outstanding_invoices(
+    customer_id: int,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     customer = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not customer:
         raise HTTPException(404, "Customer not found")
@@ -1384,7 +1512,7 @@ def customer_outstanding_invoices(customer_id: int, b: Business = Depends(curren
 @app.post("/api/invoices")
 def create_invoice(
     data: InvoiceIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1394,7 +1522,7 @@ def create_invoice(
 @app.post("/api/invoices/{invoice_id}/issue")
 def issue_invoice(
     invoice_id: int,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1414,7 +1542,7 @@ def issue_invoice(
 def cancel_issued_invoice(
     invoice_id: int,
     data: InvoiceCancelIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1575,7 +1703,12 @@ def invoice_pdf(invoice_id: int, b: Business = Depends(current_business), db: Se
 
 
 @app.post("/api/payments/preview")
-def preview_payment(data: PaymentPreviewIn, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def preview_payment(
+    data: PaymentPreviewIn,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     return preview_payment_classification(
         db=db,
         business_id=b.id,
@@ -1590,7 +1723,7 @@ def preview_payment(data: PaymentPreviewIn, b: Business = Depends(current_busine
 @app.post("/api/payments", response_model=PaymentReceiptOut)
 def create_payment(
     data: PaymentIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1603,7 +1736,7 @@ def create_payment(
 def edit_payment(
     payment_id: int,
     data: PaymentUpdateIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1615,6 +1748,7 @@ def edit_payment(
 @app.get("/api/payments")
 def list_payments(
     customer_id: int | None = None,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1648,7 +1782,12 @@ def list_payments(
 
 
 @app.get("/api/payments/{payment_id}")
-def get_payment_detail(payment_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def get_payment_detail(
+    payment_id: int,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     p = db.query(PaymentReceipt).filter_by(id=payment_id, business_id=b.id).first()
     if not p:
         raise HTTPException(404, "Payment receipt not found")
@@ -1687,7 +1826,7 @@ def get_payment_detail(payment_id: int, b: Business = Depends(current_business),
 def reverse_payment_endpoint(
     payment_id: int,
     data: PaymentReverseIn,
-    user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1703,6 +1842,7 @@ def outstanding_report(
     to_date: date | None = None,
     financial_year: str | None = None,
     include_inactive: bool = True,
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1732,13 +1872,17 @@ def _get_or_create_settings(db: Session, b: Business) -> BusinessSettings:
 def _mask_acct(val: str | None, user: User) -> str | None:
     if not val:
         return None
-    if user.role in (UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT):
+    if user.role in (UserRole.DEVELOPER, UserRole.ADMIN):
         return val
     return f"{'*' * max(0, len(val) - 4)}{val[-4:]}" if len(val) > 4 else "****"
 
 
 @app.get("/api/settings/all")
-def get_all_settings(user: User = Depends(current_user), b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def get_all_settings(
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     s = _get_or_create_settings(db, b)
     tmpl = db.get(InvoiceTemplate, b.id)
     user_count = db.query(User).filter(or_(User.business_id == b.id, User.id == b.owner_id)).count()
@@ -1756,7 +1900,7 @@ def get_all_settings(user: User = Depends(current_user), b: Business = Depends(c
         "summary": {
             "user_count": user_count,
             "audit_count": audit_count,
-            "template_mode": "custom" if tmpl else "billora-default",
+            "template_mode": "custom" if tmpl else "jobills-default",
             "template_filename": tmpl.original_filename if tmpl else None,
             "has_logo": bool(b.logo_bytes),
             "has_signature": bool(b.signature_bytes),
@@ -1889,7 +2033,7 @@ def get_all_settings(user: User = Depends(current_user), b: Business = Depends(c
 def update_settings_profile(
     data: SettingsProfileIn,
     request: Request,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
@@ -1920,7 +2064,7 @@ def update_settings_profile(
 @app.post("/api/settings/logo")
 async def upload_logo(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1940,7 +2084,7 @@ async def upload_logo(
 
 @app.delete("/api/settings/logo")
 def remove_logo(
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1962,7 +2106,7 @@ def get_logo(b: Business = Depends(current_business)):
 @app.post("/api/settings/signature")
 async def upload_signature(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -1981,7 +2125,7 @@ async def upload_signature(
 
 @app.delete("/api/settings/signature")
 def remove_signature(
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2002,7 +2146,7 @@ def get_signature(b: Business = Depends(current_business)):
 @app.put("/api/settings/invoice")
 def update_settings_invoice(
     data: SettingsInvoiceIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2026,7 +2170,7 @@ def preview_sample_invoice_pdf(b: Business = Depends(current_business), db: Sess
 @app.put("/api/settings/tax")
 def update_settings_tax(
     data: SettingsTaxIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2041,7 +2185,7 @@ def update_settings_tax(
 @app.put("/api/settings/payment")
 def update_settings_payment(
     data: SettingsPaymentIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2058,7 +2202,7 @@ def update_settings_payment(
 @app.put("/api/settings/financial-year")
 def update_settings_fy(
     data: SettingsFinancialYearIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2086,7 +2230,7 @@ def update_settings_fy(
 @app.put("/api/settings/notifications")
 def update_settings_notifications(
     data: SettingsNotificationsIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2101,7 +2245,7 @@ def update_settings_notifications(
 @app.put("/api/settings/appearance")
 def update_settings_appearance(
     data: ThemePreferenceIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2113,13 +2257,13 @@ def update_settings_appearance(
 
 
 @app.get("/api/settings/security")
-def get_security_overview(user: User = Depends(current_user), b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def get_security_overview(
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
+    b: Business = Depends(current_business),
+    db: Session = Depends(get_db),
+):
     s = _get_or_create_settings(db, b)
-    q = db.query(LoginEvent)
-    if user.role in (UserRole.OWNER, UserRole.ADMIN):
-        q = q.filter(or_(LoginEvent.business_id == b.id, LoginEvent.user_id == user.id))
-    else:
-        q = q.filter(LoginEvent.user_id == user.id)
+    q = db.query(LoginEvent).filter(or_(LoginEvent.business_id == b.id, LoginEvent.user_id == user.id))
     events = q.order_by(LoginEvent.id.desc()).limit(30).all()
     return {
         "session_timeout_minutes": s.session_timeout_minutes,
@@ -2143,7 +2287,7 @@ def get_security_overview(user: User = Depends(current_user), b: Business = Depe
 @app.put("/api/settings/security")
 def update_settings_security(
     data: SettingsSecurityIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2159,7 +2303,7 @@ def update_settings_security(
 @app.post("/api/settings/data/backup")
 def create_data_backup(
     data: BackupRequestIn,
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2174,7 +2318,7 @@ def create_data_backup(
 
 @app.get("/api/settings/data/backups")
 def get_backups_list(
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2184,7 +2328,7 @@ def get_backups_list(
 @app.get("/api/settings/data/backups/{backup_id}/download")
 def download_saved_backup(
     backup_id: int,
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2192,13 +2336,13 @@ def download_saved_backup(
     if not rec:
         raise HTTPException(404, "Backup snapshot not found")
     ext = "enc.json" if rec.encrypted else "json"
-    fname = f"solution-ultimate-backup-{rec.id}.{ext}"
+    fname = f"jobills-backup-{rec.id}.{ext}"
     return Response(rec.snapshot_bytes, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 @app.post("/api/settings/data/verify-integrity")
 def verify_data_integrity_endpoint(
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2212,7 +2356,7 @@ async def restore_data_backup(
     file: UploadFile = File(...),
     confirm: bool = Form(False),
     passphrase: str = Form(""),
-    actor: User = Depends(require_roles(UserRole.OWNER)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2229,7 +2373,7 @@ async def restore_data_backup(
 @app.get("/api/settings/data/export/{kind}")
 def export_data_csv(
     kind: str,
-    actor: User = Depends(current_user),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2249,7 +2393,7 @@ def export_data_csv(
 @app.post("/api/settings/data/import/customers")
 async def import_customers_endpoint(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2266,7 +2410,7 @@ async def import_customers_endpoint(
 @app.post("/api/settings/data/import/products")
 async def import_products_endpoint(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT, UserRole.STAFF)),
+    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2286,7 +2430,7 @@ def list_audit_logs(
     action: str = "",
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=5, le=100),
-    _: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
 ):
@@ -2323,7 +2467,7 @@ def list_audit_logs(
 @app.post("/api/settings/feedback")
 def submit_feedback(
     data: FeedbackIn,
-    user: User = Depends(current_user),
+    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
@@ -2345,7 +2489,7 @@ def submit_feedback(
     support_email = get_settings().support_email
     send_email_best_effort(
         support_email,
-        f"[Solution Ultimate Feedback] {data.subject} ({data.rating}/5)",
+        f"[Jobills Feedback] {data.subject} ({data.rating}/5)",
         f"<p><strong>From:</strong> {user.full_name} ({user.email}) — {b.name}</p><p><strong>Category:</strong> {data.category} · <strong>Rating:</strong> {data.rating}/5</p><p>{data.message}</p>",
         f"From: {user.full_name} ({user.email}) - {b.name}\nCategory: {data.category} ({data.rating}/5)\n\n{data.message}",
     )
@@ -2354,7 +2498,7 @@ def submit_feedback(
 
 @app.get("/api/settings/feedback")
 def list_my_feedback(
-    user: User = Depends(current_user),
+    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
     b: Business = Depends(current_business),
     platform_db: Session = Depends(get_platform_db),
 ):

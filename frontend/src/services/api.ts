@@ -1,8 +1,18 @@
 export const API = import.meta.env.VITE_API_URL ?? (import.meta.env.PROD ? '' : 'http://localhost:8000');
 
-export const authHeaders = (): Record<string, string> => ({
-  Authorization: `Bearer ${localStorage.getItem('token') || ''}`,
-});
+export const authHeaders = (): Record<string, string> => {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${localStorage.getItem('token') || ''}`,
+  };
+  const devBizId = localStorage.getItem('dev_business_id');
+  if (devBizId) headers['X-Business-Id'] = devBizId;
+  return headers;
+};
+
+export function clearDevBusinessContext() {
+  localStorage.removeItem('dev_business_id');
+  localStorage.removeItem('dev_business_name');
+}
 
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(API + path, {

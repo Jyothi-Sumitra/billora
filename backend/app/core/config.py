@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     google_client_id: str = ""
     support_email: str = "jyothisumitravaddi@gmail.com"
+    developer_emails: str = "jyothisumitravaddi@gmail.com"
     frontend_url: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
@@ -49,6 +50,13 @@ class Settings(BaseSettings):
     @property
     def origins(self) -> list[str]:
         return [x.strip() for x in self.cors_origins.split(",") if x.strip()]
+
+    @property
+    def developer_email_set(self) -> set[str]:
+        emails = {x.strip().lower() for x in self.developer_emails.split(",") if x.strip()}
+        if self.support_email.strip():
+            emails.add(self.support_email.strip().lower())
+        return emails
 
 
 @lru_cache

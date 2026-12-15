@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { KeyRound, ShieldCheck, UserPlus, Users as UsersIcon } from 'lucide-react';
 import { api } from '../services/api';
 
-type UserRoleType = 'OWNER' | 'ADMIN' | 'ACCOUNTANT' | 'STAFF' | 'VIEWER';
+type UserRoleType = 'DEVELOPER' | 'ADMIN' | 'ACCOUNTANT';
 
 interface UserRecord {
   id: number;
@@ -16,11 +16,9 @@ interface UserRecord {
 }
 
 const ROLE_LABELS: Record<UserRoleType, string> = {
-  OWNER: 'Owner (Full Control & Users)',
-  ADMIN: 'Admin (Users, Settings & Finance)',
-  ACCOUNTANT: 'Accountant (Ledger, Payments & Reports)',
-  STAFF: 'Staff (Invoices, Customers & Products)',
-  VIEWER: 'Viewer (Read-Only Access)',
+  DEVELOPER: 'Developer (Access to Every Business Account)',
+  ADMIN: 'Admin / Business Owner (Full Business Account Access)',
+  ACCOUNTANT: 'Accountant / Manager (Create Invoice & Check Invoices Only)',
 };
 
 export function UsersPage({
@@ -39,7 +37,7 @@ export function UsersPage({
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState<UserRoleType>('STAFF');
+  const [role, setRole] = useState<UserRoleType>('ACCOUNTANT');
 
   // Password reset modal state
   const [resetTarget, setResetTarget] = useState<UserRecord | null>(null);
@@ -49,13 +47,13 @@ export function UsersPage({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
-  const canManageUsers = me?.role === 'OWNER' || me?.role === 'ADMIN';
+  const canManageUsers = me?.role === 'DEVELOPER' || me?.role === 'ADMIN';
 
   const load = async () => {
     try {
       const profile = await api<UserRecord>('/api/auth/me');
       setMe(profile);
-      if (profile.role === 'OWNER' || profile.role === 'ADMIN') {
+      if (profile.role === 'DEVELOPER' || profile.role === 'ADMIN') {
         const list = await api<UserRecord[]>('/api/users');
         setUsers(list);
       }
@@ -85,7 +83,7 @@ export function UsersPage({
       setFullName('');
       setEmail('');
       setPassword('');
-      setRole('STAFF');
+      setRole('ACCOUNTANT');
       setMsg('User created and stored in PostgreSQL database.');
       await load();
     } catch (e) {
@@ -234,14 +232,12 @@ export function UsersPage({
                 <label>
                   Assigned Role
                   <select value={role} onChange={(e) => setRole(e.target.value as UserRoleType)}>
-                    {me?.role === 'OWNER' && <option value="ADMIN">{ROLE_LABELS.ADMIN}</option>}
+                    {me?.role === 'DEVELOPER' && <option value="ADMIN">{ROLE_LABELS.ADMIN}</option>}
                     <option value="ACCOUNTANT">{ROLE_LABELS.ACCOUNTANT}</option>
-                    <option value="STAFF">{ROLE_LABELS.STAFF}</option>
-                    <option value="VIEWER">{ROLE_LABELS.VIEWER}</option>
                   </select>
                 </label>
                 <div style={{ gridColumn: '1 / -1' }}>
-                  <button className="primary" type="submit">Create User Account</button>
+                  <button className="primary" type="submit">Create Manager / User</button>
                 </div>
               </form>
             </div>
@@ -251,11 +247,9 @@ export function UsersPage({
                 <ShieldCheck size={18} /> Authorization Roles
               </h2>
               <ul className="clean-list" style={{ marginTop: 0 }}>
-                <li><strong>OWNER</strong><span>Full business control, templates, voucher series, finance &amp; users</span></li>
-                <li><strong>ADMIN</strong><span>Manage staff/accountant users, templates, settings &amp; all billing</span></li>
-                <li><strong>ACCOUNTANT</strong><span>Record/edit/reverse payments, opening balances, adjustments, cancel invoices</span></li>
-                <li><strong>STAFF</strong><span>Create/issue invoices, manage customers &amp; products</span></li>
-                <li><strong>VIEWER</strong><span>Read-only access to dashboard, invoices, ledger &amp; exports</span></li>
+                <li><strong>DEVELOPER</strong><span>Platform-wide access to view and manage every business account</span></li>
+                <li><strong>ADMIN (Owner)</strong><span>Full control of their own business account, ledger, settings &amp; manager logins</span></li>
+                <li><strong>ACCOUNTANT (Manager)</strong><span>Restricted solely to creating invoices and checking invoice history</span></li>
               </ul>
             </div>
           </div>
@@ -280,16 +274,15 @@ export function UsersPage({
                 </thead>
                 <tbody>
                   {users.map((u) => {
-                    const isOwner = u.role === 'OWNER';
+                    const isProtected = u.role === 'DEVELOPER' || (me?.role === 'ADMIN' && u.role !== 'ACCOUNTANT');
                     const isSelf = me?.id === u.id;
-                    const lockedForAdmin = me?.role === 'ADMIN' && (u.role === 'OWNER' || u.role === 'ADMIN') && !isSelf;
                     return (
                       <tr key={u.id}>
                         <td>#{u.id}</td>
                         <td><strong>{u.full_name}</strong>{isSelf ? ' (You)' : ''}</td>
                         <td>{u.email}</td>
                         <td>
-                          {isOwner || lockedForAdmin ? (
+                          {isProtected ? (
                             <span className="badge badge-invoice">{u.role}</span>
                           ) : (
                             <select
@@ -297,10 +290,8 @@ export function UsersPage({
                               onChange={(e) => void changeRole(u, e.target.value as UserRoleType)}
                               style={{ minWidth: 130 }}
                             >
-                              {me?.role === 'OWNER' && <option value="ADMIN">ADMIN</option>}
+                              {me?.role === 'DEVELOPER' && <option value="ADMIN">ADMIN</option>}
                               <option value="ACCOUNTANT">ACCOUNTANT</option>
-                              <option value="STAFF">STAFF</option>
-                              <option value="VIEWER">VIEWER</option>
                             </select>
                           )}
                         </td>
@@ -313,7 +304,7 @@ export function UsersPage({
                         <td>{fmtDate(u.last_login_at)}</td>
                         <td>
                           <div className="row-gap">
-                            {!lockedForAdmin && (
+                            {(!isProtected || isSelf) && (
                               <button
                                 type="button"
                                 className="secondary"
@@ -325,7 +316,7 @@ export function UsersPage({
                                 Reset Password
                               </button>
                             )}
-                            {!isOwner && !isSelf && !lockedForAdmin && (
+                            {!isProtected && !isSelf && (
                               <button type="button" className="plain" onClick={() => void toggleActive(u)}>
                                 {u.active ? 'Disable' : 'Enable'}
                               </button>
@@ -343,7 +334,7 @@ export function UsersPage({
       ) : (
         <div className="card" style={{ marginBottom: 18 }}>
           <p className="muted-note" style={{ margin: 0 }}>
-            User directory and role management are restricted to <strong>OWNER</strong> and <strong>ADMIN</strong> accounts.
+            Manager and user directory management is restricted to <strong>ADMIN</strong> and <strong>DEVELOPER</strong> accounts.
           </p>
         </div>
       )}

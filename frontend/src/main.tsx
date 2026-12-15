@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, BarChart3, LayoutDashboard, LogOut, Plus, Receipt, Settings, Users, Package, History as HistoryIcon, Upload } from 'lucide-react';
+import { BookOpen, LayoutDashboard, LogOut, Plus, Receipt, Settings, Users, Package, History as HistoryIcon, Shield } from 'lucide-react';
 import './styles.css';
-import { API, api, authHeaders, openAuthBlob } from './services/api';
+import { API, api, authHeaders, clearDevBusinessContext, openAuthBlob } from './services/api';
 import { Customer, Product } from './types';
 import { DashboardPage } from './pages/DashboardPage';
 import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
@@ -29,36 +29,99 @@ document.addEventListener(
 function Shell({ children }: { children: React.ReactNode }) {
   const nav = useNavigate();
   const loc = useLocation();
+  const [role, setRole] = useState<string>(() => localStorage.getItem('user_role') || 'ADMIN');
+  const devBizId = localStorage.getItem('dev_business_id');
+  const devBizName = localStorage.getItem('dev_business_name');
+
   useEffect(() => {
     if (!localStorage.getItem('token')) return;
-    api<{ appearance?: { theme_mode?: string } }>('/api/settings/all')
-      .then((res) => {
-        if (res?.appearance) applyAppearancePreferences(res.appearance);
+    api<{ role?: string; theme_mode?: string }>('/api/auth/me')
+      .then((me) => {
+        if (me?.role) {
+          setRole(me.role);
+          localStorage.setItem('user_role', me.role);
+        }
+        if (me?.theme_mode) {
+          applyAppearancePreferences({ theme_mode: me.theme_mode });
+        }
       })
       .catch(() => {});
   }, []);
+
+  const isAccountant = role === 'ACCOUNTANT';
+  useEffect(() => {
+    if (!isAccountant) return;
+    const allowed = loc.pathname === '/invoices' || loc.pathname.startsWith('/invoices/new');
+    if (!allowed) {
+      nav('/invoices/new', { replace: true });
+    }
+  }, [isAccountant, loc.pathname, nav]);
+
   const cls = (path: string) => (loc.pathname.startsWith(path) ? 'active-nav' : '');
   return (
     <div className="app">
       <aside className="no-print">
         <div className="brand">
-          <img src="/favicon.png" alt="Billora" style={{ width: 26, height: 26, borderRadius: 6 }} /> Billora
+          <img src="/favicon.png" alt="Jobills" style={{ width: 26, height: 26, borderRadius: 6 }} /> Jobills
         </div>
-        <Link className={cls('/dashboard')} to="/dashboard"><LayoutDashboard size={16} /> Dashboard</Link>
-        <Link className={cls('/invoices/new')} to="/invoices/new"><Plus size={16} /> Create Invoice</Link>
-        <Link className={loc.pathname === '/invoices' ? 'active-nav' : ''} to="/invoices"><HistoryIcon size={16} /> Invoice History</Link>
-        <Link className={cls('/customers')} to="/customers"><Users size={16} /> Customers</Link>
-        <Link className={cls('/party-ledger') || cls('/accounts')} to="/party-ledger"><BookOpen size={16} /> Customer Accounts</Link>
-        <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments & Vouchers</Link>
-        <Link className={cls('/products')} to="/products"><Package size={16} /> Products</Link>
-        <Link className={cls('/reports')} to="/reports"><BarChart3 size={16} /> Reports</Link>
-        <Link className={cls('/settings')} to="/settings"><Settings size={16} /> Settings</Link>
-        <Link className={cls('/template')} to="/template"><Upload size={16} /> Invoice Template</Link>
-        <button onClick={() => { localStorage.clear(); nav('/login'); }}>
-          <LogOut size={16} /> Sign out
-        </button>
+        {isAccountant ? (
+          <>
+            <Link className={cls('/invoices/new')} to="/invoices/new"><Plus size={16} /> Create Invoice</Link>
+            <Link className={loc.pathname === '/invoices' ? 'active-nav' : ''} to="/invoices"><HistoryIcon size={16} /> Invoice history</Link>
+            <button onClick={() => { localStorage.clear(); nav('/login'); }}>
+              <LogOut size={16} /> Sign out
+            </button>
+          </>
+        ) : (
+          <>
+            <Link className={cls('/dashboard')} to="/dashboard"><LayoutDashboard size={16} /> Dashboard</Link>
+            <Link className={cls('/invoices/new')} to="/invoices/new"><Plus size={16} /> Create Invoice</Link>
+            <Link className={loc.pathname === '/invoices' ? 'active-nav' : ''} to="/invoices"><HistoryIcon size={16} /> Invoice history</Link>
+            <Link className={loc.pathname.startsWith('/party-ledger') || loc.pathname.startsWith('/accounts') ? 'active-nav' : ''} to="/party-ledger"><BookOpen size={16} /> Party ledger</Link>
+            <Link className={cls('/customers')} to="/customers"><Users size={16} /> Add customers</Link>
+            <Link className={cls('/products')} to="/products"><Package size={16} /> Add products</Link>
+            <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments &amp; vouchers</Link>
+            <Link className={cls('/settings')} to="/settings" style={{ marginTop: 'auto' }}><Settings size={16} /> Settings</Link>
+          </>
+        )}
       </aside>
-      <main>{children}</main>
+      <main>
+        {role === 'DEVELOPER' && devBizId && (
+          <div
+            className="no-print"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              padding: '8px 14px',
+              marginBottom: 14,
+              borderRadius: 10,
+              background: '#eff6ff',
+              border: '1px solid #bfdbfe',
+              color: '#1e3a8a',
+              fontSize: 13,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Shield size={15} /> Developer Mode: Viewing account <strong>{devBizName || `#${devBizId}`}</strong>
+            </span>
+            <button
+              type="button"
+              className="secondary"
+              style={{ width: 'auto', margin: 0, padding: '4px 10px', fontSize: 12 }}
+              onClick={() => {
+                clearDevBusinessContext();
+                nav('/settings/developer');
+                window.location.reload();
+              }}
+            >
+              All Developer Accounts
+            </button>
+          </div>
+        )}
+        {children}
+      </main>
     </div>
   );
 }
@@ -462,12 +525,12 @@ function Template() {
       <header>
         <div>
           <h1>Invoice template</h1>
-          <p>Use Billora’s default GST design or preserve a business-specific template.</p>
+          <p>Use Jobills’s default GST design or preserve a business-specific template.</p>
         </div>
       </header>
       <div className="card">
-        <h2>{status?.uploaded ? 'Custom template active' : 'Billora default template active'}</h2>
-        <p>{status?.uploaded ? `Current file: ${status.filename}` : 'No template is required. Billora will generate a professional GST invoice using its default layout.'}</p>
+        <h2>{status?.uploaded ? 'Custom template active' : 'Jobills default template active'}</h2>
+        <p>{status?.uploaded ? `Current file: ${status.filename}` : 'No template is required. Jobills will generate a professional GST invoice using its default layout.'}</p>
         <form onSubmit={upload}>
           <label>Upload an invoice template PDF<input name="template" required type="file" accept="application/pdf" /></label>
           <button className="primary">Upload template</button>

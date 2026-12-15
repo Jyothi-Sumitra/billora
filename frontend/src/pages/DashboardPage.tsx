@@ -169,7 +169,7 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
       {/* 1. DASHBOARD HEADER */}
       <div className="dash-topbar card">
         <div className="dash-brand-block">
-          <img src="/favicon.png" alt="Billora logo" className="dash-logo" />
+          <img src="/favicon.png" alt="Jobills logo" className="dash-logo" />
           <div>
             <div className="dash-biz-title">{business?.name || 'Business Dashboard'}</div>
             <div className="dash-biz-sub">

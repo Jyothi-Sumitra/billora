@@ -13,7 +13,7 @@ export function TaxSettingsSection({ bundle, onSaved, onDirtyChange }: Props) {
   const [form, setForm] = useState(bundle.tax);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const canEdit = bundle.user.role === 'OWNER' || bundle.user.role === 'ADMIN';
+  const canEdit = bundle.user.role === 'DEVELOPER' || bundle.user.role === 'ADMIN';
 
   useEffect(() => {
     setForm(bundle.tax);

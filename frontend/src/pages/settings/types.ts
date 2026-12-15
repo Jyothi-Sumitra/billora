@@ -14,7 +14,7 @@ export interface SettingsBundle {
     id: number;
     full_name: string;
     email: string;
-    role: 'OWNER' | 'ADMIN' | 'ACCOUNTANT' | 'STAFF' | 'VIEWER';
+    role: 'DEVELOPER' | 'ADMIN' | 'ACCOUNTANT';
     auth_provider?: string;
     email_verified?: boolean;
   };

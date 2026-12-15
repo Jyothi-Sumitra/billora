@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  BarChart3,
   Bell,
   Building2,
   Database,
@@ -12,15 +13,19 @@ import {
   Palette,
   Search,
   Shield,
+  Users,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { FinancialYearOption, VoucherSeries } from '../../types';
+import { CustomerAccountsPage } from '../CustomerAccountsPage';
+import { UsersPage } from '../UsersPage';
 import { InvoiceSettingsSection } from './InvoiceSettingsSection';
 import {
   AboutSupportSection,
   AppearanceSettingsSection,
   AuditLogsSection,
   DataManagementSection,
+  DeveloperPortalSection,
   FeedbackSettingsSection,
   NotificationsSettingsSection,
   SecuritySettingsSection,
@@ -36,7 +41,10 @@ interface CategoryDef {
   keywords: string;
   icon: React.ComponentType<{ size?: number }>;
   badge: (b: SettingsBundle) => string;
+  devOnly?: boolean;
 }
+
+const PassthroughShell: React.FC<{ children: React.ReactNode }> = ({ children }) => <>{children}</>;
 
 const CATEGORIES: CategoryDef[] = [
   {
@@ -49,11 +57,27 @@ const CATEGORIES: CategoryDef[] = [
   },
   {
     id: 'invoice',
-    title: 'Invoice Configuration',
-    description: 'Invoice prefix, voucher numbering series, PDF template upload, layout, and sample preview.',
+    title: 'Invoice Configuration & Template',
+    description: 'Invoice prefix, voucher numbering series, custom PDF template upload, layout, and sample preview.',
     keywords: 'prefix number series template pdf footer notes due date layout sample dc transport voucher',
     icon: FileText,
     badge: (b) => `${b.invoice.voucher_prefix} · #${b.invoice.next_invoice_number}`,
+  },
+  {
+    id: 'managers',
+    title: 'Manager (Accountant) Access',
+    description: 'Create and manage Accountant (Manager) logins restricted to Create Invoice and Invoice history.',
+    keywords: 'manager accountant user login role permissions access create',
+    icon: Users,
+    badge: (b) => `${b.summary.user_count} Users`,
+  },
+  {
+    id: 'reports',
+    title: 'Reports & Outstanding',
+    description: 'Customer outstanding balances, financial-year analytics, and exportable statements.',
+    keywords: 'reports outstanding balances analytics summary export',
+    icon: BarChart3,
+    badge: () => 'Reports',
   },
   {
     id: 'notifications',
@@ -66,7 +90,7 @@ const CATEGORIES: CategoryDef[] = [
   {
     id: 'appearance',
     title: 'Appearance & Preferences',
-    description: 'Choose Light or Dark theme mode for Solution Ultimate.',
+    description: 'Choose Light or Dark theme mode for Jobills.',
     keywords: 'theme dark light mode appearance',
     icon: Palette,
     badge: (b) => (b.appearance?.theme_mode === 'dark' ? 'Dark' : 'Light'),
@@ -110,6 +134,15 @@ const CATEGORIES: CategoryDef[] = [
     keywords: 'feedback rating review suggestion bug developer',
     icon: MessageSquare,
     badge: () => 'Feedback',
+  },
+  {
+    id: 'developer',
+    title: 'Developer Portal (All Accounts)',
+    description: 'View every registered business and user on Jobills, toggle user access, and open any account.',
+    keywords: 'developer accounts businesses users platform admin',
+    icon: Shield,
+    badge: () => 'Developer',
+    devOnly: true,
   },
 ];
 
@@ -166,23 +199,43 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
     nav(targetPath);
   };
 
+  const isDeveloper = (bundle?.user.role || localStorage.getItem('user_role')) === 'DEVELOPER';
+
   const activeCategory = useMemo(() => CATEGORIES.find((c) => c.id === category) || null, [category]);
 
   const filteredCats = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return CATEGORIES;
-    return CATEGORIES.filter(
+    const visible = CATEGORIES.filter((c) => !c.devOnly || isDeveloper);
+    if (!q) return visible;
+    return visible.filter(
       (c) =>
         c.title.toLowerCase().includes(q) ||
         c.description.toLowerCase().includes(q) ||
         c.keywords.toLowerCase().includes(q)
     );
-  }, [search]);
+  }, [search, isDeveloper]);
+
+  if (category === 'developer' && isDeveloper) {
+    return (
+      <Shell>
+        <div className="settings-sub-header">
+          <button type="button" className="secondary" style={{ width: 'auto', margin: 0 }} onClick={() => navigateTo('/settings')}>
+            <ArrowLeft size={15} /> All Settings
+          </button>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 22 }}>Developer Portal (All Accounts)</h1>
+            <p className="muted-note" style={{ margin: '2px 0 0' }}>View every registered business and user on Jobills.</p>
+          </div>
+        </div>
+        <DeveloperPortalSection />
+      </Shell>
+    );
+  }
 
   if (loading) {
     return (
       <Shell>
-        <div className="card"><p>Loading Solution Ultimate Settings...</p></div>
+        <div className="card"><p>Loading Jobills Settings...</p></div>
       </Shell>
     );
   }
@@ -204,6 +257,10 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <ProfileSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'invoice':
         return <InvoiceSettingsSection bundle={bundle} fys={fys} series={series} onSaved={loadAll} onDirtyChange={setDirty} />;
+      case 'managers':
+        return <UsersPage Shell={PassthroughShell} embedded />;
+      case 'reports':
+        return <CustomerAccountsPage Shell={PassthroughShell} defaultTab="outstanding" />;
       case 'notifications':
         return <NotificationsSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'appearance':
@@ -218,6 +275,8 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <AboutSupportSection bundle={bundle} />;
       case 'feedback':
         return <FeedbackSettingsSection bundle={bundle} />;
+      case 'developer':
+        return <DeveloperPortalSection />;
       default:
         return null;
     }
@@ -231,7 +290,7 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
             <div>
               <h1>Settings &amp; Business Configuration</h1>
               <p>
-                Solution Ultimate · {bundle.profile.name} · Signed in as {bundle.user.full_name}
+                Jobills · {bundle.profile.name} · Signed in as {bundle.user.full_name} ({bundle.user.role})
               </p>
             </div>
             <div className="settings-search-wrap">

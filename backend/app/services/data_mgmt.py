@@ -59,7 +59,7 @@ def export_business_backup(
     s = business.settings
     payload = {
         "schema_version": 1,
-        "application": "Solution Ultimate",
+        "application": "Jobills",
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "business": {
             "name": business.name,
@@ -255,7 +255,7 @@ def export_business_backup(
             "ciphertext": token,
         }
         out_bytes = json.dumps(envelope, indent=2).encode("utf-8")
-        filename = f"solution-ultimate-backup-{ts_slug}.enc.json"
+        filename = f"jobills-backup-{ts_slug}.enc.json"
         encrypted = True
     else:
         envelope = {
@@ -264,7 +264,7 @@ def export_business_backup(
             "payload": payload,
         }
         out_bytes = json.dumps(envelope, indent=2).encode("utf-8")
-        filename = f"solution-ultimate-backup-{ts_slug}.json"
+        filename = f"jobills-backup-{ts_slug}.json"
         encrypted = False
 
     if persist_record:
@@ -398,7 +398,7 @@ def restore_business_backup(
         raise HTTPException(422, "Invalid backup file: expected UTF-8 JSON")
 
     if not isinstance(envelope, dict) or "checksum_sha256" not in envelope:
-        raise HTTPException(422, "Invalid Solution Ultimate backup format")
+        raise HTTPException(422, "Invalid Jobills backup format")
 
     if envelope.get("encrypted"):
         if not passphrase or not passphrase.strip():

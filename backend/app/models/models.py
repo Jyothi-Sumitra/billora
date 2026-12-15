@@ -13,11 +13,9 @@ class InvoiceStatus(str, enum.Enum):
 
 
 class UserRole(str, enum.Enum):
-    OWNER = "OWNER"
+    DEVELOPER = "DEVELOPER"
     ADMIN = "ADMIN"
     ACCOUNTANT = "ACCOUNTANT"
-    STAFF = "STAFF"
-    VIEWER = "VIEWER"
 
 
 class VoucherSeriesKind(str, enum.Enum):
@@ -76,7 +74,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     full_name: Mapped[str] = mapped_column(String(150))
     business_id: Mapped[int | None] = mapped_column(ForeignKey("businesses.id"), index=True, nullable=True)
-    role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.OWNER)
+    role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.ADMIN)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     auth_provider: Mapped[str] = mapped_column(String(30), default="email")
     email_verified: Mapped[bool] = mapped_column(Boolean, default=True)
