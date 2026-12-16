@@ -368,8 +368,8 @@ def _ensure_postgres_v1_backfill() -> None:
         if ver != "0008":
             conn.execute(
                 text(
-                    "INSERT INTO platform_admins (user_id, is_active, notes) "
-                    "SELECT id, active, 'Migrated in 0008' FROM users "
+                    "INSERT INTO platform_admins (user_id, is_active, mfa_enforced, notes) "
+                    "SELECT id, active, FALSE, 'Migrated in 0008' FROM users "
                     "WHERE role::text = 'DEVELOPER' AND deleted_at IS NULL "
                     "ON CONFLICT (user_id) DO NOTHING"
                 )
@@ -395,8 +395,8 @@ def _ensure_postgres_v1_backfill() -> None:
             )
             conn.execute(
                 text(
-                    "INSERT INTO business_subscriptions (business_id, plan_id, status) "
-                    "SELECT b.id, (SELECT id FROM subscription_plans WHERE code = 'FREE_LEGACY' LIMIT 1), 'LEGACY_EXEMPT'::subscriptionstatus "
+                    "INSERT INTO business_subscriptions (business_id, plan_id, status, auto_renew) "
+                    "SELECT b.id, (SELECT id FROM subscription_plans WHERE code = 'FREE_LEGACY' LIMIT 1), 'LEGACY_EXEMPT'::subscriptionstatus, FALSE "
                     "FROM businesses b ON CONFLICT (business_id) DO NOTHING"
                 )
             )
@@ -458,22 +458,34 @@ def _resolve_frontend_origin(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _run_startup_schema_init() -> None:
+    _ensure_postgres_enums()
+    Base.metadata.create_all(bind=engine)
+    _ensure_postgres_user_columns()
+    init_platform_schema()
+    _ensure_postgres_v1_backfill()
+    with next(get_db()) as app_db, next(get_platform_db()) as plat_db:
+        seed_permissions(app_db)
+        app_db.commit()
+        for u in app_db.query(User).all():
+            _sync_platform_user(plat_db, u)
+        for b in app_db.query(Business).all():
+            owner = app_db.get(User, b.owner_id)
+            _sync_platform_business(plat_db, b, owner.email if owner else "")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
-        _ensure_postgres_enums()
-        Base.metadata.create_all(bind=engine)
-        _ensure_postgres_user_columns()
-        init_platform_schema()
-        _ensure_postgres_v1_backfill()
-        with next(get_db()) as app_db, next(get_platform_db()) as plat_db:
-            seed_permissions(app_db)
-            app_db.commit()
-            for u in app_db.query(User).all():
-                _sync_platform_user(plat_db, u)
-            for b in app_db.query(Business).all():
-                owner = app_db.get(User, b.owner_id)
-                _sync_platform_business(plat_db, b, owner.email if owner else "")
+        if engine.dialect.name == "postgresql":
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
+                lock_conn.execute(text("SELECT pg_advisory_lock(780142007)"))
+                try:
+                    _run_startup_schema_init()
+                finally:
+                    lock_conn.execute(text("SELECT pg_advisory_unlock(780142007)"))
+        else:
+            _run_startup_schema_init()
     except Exception:
         logging.getLogger("jobills.startup").exception("Startup schema initialization encountered an error")
     yield

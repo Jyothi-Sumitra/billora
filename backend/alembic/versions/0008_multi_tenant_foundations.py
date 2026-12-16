@@ -334,8 +334,8 @@ def upgrade() -> None:
     )
     if is_pg:
         op.execute(
-            "INSERT INTO platform_admins (user_id, is_active, notes) "
-            "SELECT id, active, 'Migrated in 0008' FROM users "
+            "INSERT INTO platform_admins (user_id, is_active, mfa_enforced, notes) "
+            "SELECT id, active, FALSE, 'Migrated in 0008' FROM users "
             "WHERE role::text = 'DEVELOPER' AND deleted_at IS NULL "
             "ON CONFLICT (user_id) DO NOTHING"
         )
@@ -355,8 +355,8 @@ def upgrade() -> None:
             "ON CONFLICT (business_id, user_id) DO NOTHING"
         )
         op.execute(
-            "INSERT INTO business_subscriptions (business_id, plan_id, status) "
-            "SELECT b.id, (SELECT id FROM subscription_plans WHERE code = 'FREE_LEGACY' LIMIT 1), 'LEGACY_EXEMPT'::subscriptionstatus "
+            "INSERT INTO business_subscriptions (business_id, plan_id, status, auto_renew) "
+            "SELECT b.id, (SELECT id FROM subscription_plans WHERE code = 'FREE_LEGACY' LIMIT 1), 'LEGACY_EXEMPT'::subscriptionstatus, FALSE "
             "FROM businesses b ON CONFLICT (business_id) DO NOTHING"
         )
 
