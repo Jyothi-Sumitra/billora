@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { API, api } from '../services/api';
+import { API, api, clearDevBusinessContext } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 
 declare global {
   interface Window {
@@ -15,7 +16,7 @@ declare global {
   }
 }
 
-function GoogleButton({
+export function GoogleButton({
   onToken,
   onError,
 }: {
@@ -84,33 +85,41 @@ function GoogleButton({
 
 export function LoginPage() {
   const nav = useNavigate();
+  const { refreshAuth } = useAuth();
+  const [params] = useSearchParams();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(
+    params.get('reason') === 'expired' ? 'Your session expired or was revoked. Please sign in again.' : ''
+  );
   const [forgotMode, setForgotMode] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const routeAfterAuth = async (d: { access_token: string; needs_business_setup?: boolean; role?: string; context_type?: string }) => {
+    clearDevBusinessContext();
+    localStorage.setItem('token', d.access_token);
+    if (d.role) localStorage.setItem('user_role', d.role);
+    await refreshAuth();
+    if (d.context_type === 'DEVELOPER' || d.role === 'DEVELOPER') {
+      nav('/dev');
+    } else if (d.needs_business_setup) {
+      nav('/onboarding');
+    } else {
+      nav('/dashboard');
+    }
+  };
+
   const handleGoogleCredential = async (credential: string) => {
     setError('');
     try {
-      localStorage.removeItem('dev_business_id');
-      localStorage.removeItem('dev_business_name');
-      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string }>('/api/auth/google', {
+      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string; context_type?: string }>('/api/auth/google', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ id_token: credential }),
       });
-      localStorage.setItem('token', d.access_token);
-      if (d.role) localStorage.setItem('user_role', d.role);
-      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
-        nav('/settings/developer');
-      } else if (d.needs_business_setup) {
-        nav('/onboarding');
-      } else {
-        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
-      }
+      await routeAfterAuth(d);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -122,8 +131,6 @@ export function LoginPage() {
     setNotice('');
     setBusy(true);
     try {
-      localStorage.removeItem('dev_business_id');
-      localStorage.removeItem('dev_business_name');
       const body = new URLSearchParams({ username: email, password });
       const r = await fetch(API + '/api/auth/login', {
         method: 'POST',
@@ -132,15 +139,7 @@ export function LoginPage() {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || 'Sign in failed');
-      localStorage.setItem('token', d.access_token);
-      if (d.role) localStorage.setItem('user_role', d.role);
-      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
-        nav('/settings/developer');
-      } else if (d.needs_business_setup) {
-        nav('/onboarding');
-      } else {
-        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
-      }
+      await routeAfterAuth(d);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -239,6 +238,7 @@ export function LoginPage() {
 
 export function RegisterPage() {
   const nav = useNavigate();
+  const { refreshAuth } = useAuth();
   const [step, setStep] = useState<'account' | 'otp'>('account');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -273,8 +273,7 @@ export function RegisterPage() {
     setError('');
     setBusy(true);
     try {
-      localStorage.removeItem('dev_business_id');
-      localStorage.removeItem('dev_business_name');
+      clearDevBusinessContext();
       const res = await api<{ access_token: string; role?: string }>('/api/auth/register/verify-otp', {
         method: 'POST',
         headers: {},
@@ -282,7 +281,8 @@ export function RegisterPage() {
       });
       localStorage.setItem('token', res.access_token);
       if (res.role) localStorage.setItem('user_role', res.role);
-      nav(res.role === 'DEVELOPER' ? '/settings/developer' : '/onboarding');
+      await refreshAuth();
+      nav('/onboarding');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -293,21 +293,21 @@ export function RegisterPage() {
   const handleGoogle = async (credential: string) => {
     setError('');
     try {
-      localStorage.removeItem('dev_business_id');
-      localStorage.removeItem('dev_business_name');
-      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string }>('/api/auth/google', {
+      clearDevBusinessContext();
+      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string; context_type?: string }>('/api/auth/google', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ id_token: credential }),
       });
       localStorage.setItem('token', d.access_token);
       if (d.role) localStorage.setItem('user_role', d.role);
-      if (d.role === 'DEVELOPER' && d.needs_business_setup) {
-        nav('/settings/developer');
+      await refreshAuth();
+      if (d.context_type === 'DEVELOPER' || d.role === 'DEVELOPER') {
+        nav('/dev');
       } else if (d.needs_business_setup) {
         nav('/onboarding');
       } else {
-        nav(d.role === 'ACCOUNTANT' ? '/invoices/new' : '/dashboard');
+        nav('/dashboard');
       }
     } catch (e) {
       setError((e as Error).message);
@@ -366,6 +366,7 @@ export function RegisterPage() {
 
 export function OnboardingPage() {
   const nav = useNavigate();
+  const { refreshAuth } = useAuth();
   const [form, setForm] = useState({
     name: '',
     gstin: '',
@@ -388,7 +389,7 @@ export function OnboardingPage() {
     setError('');
     setBusy(true);
     try {
-      await api('/api/business', {
+      const bizRes = await api<{ access_token?: string }>('/api/business', {
         method: 'POST',
         body: JSON.stringify({
           ...form,
@@ -399,6 +400,11 @@ export function OnboardingPage() {
           starting_invoice_number: Number(form.starting_invoice_number || 1),
         }),
       });
+      if (bizRes?.access_token) {
+        localStorage.setItem('token', bizRes.access_token);
+        localStorage.setItem('user_role', 'ADMIN');
+      }
+      await refreshAuth();
       nav('/dashboard');
     } catch (e) {
       setError((e as Error).message);

@@ -75,6 +75,7 @@ def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | 
         unit = row.unit or (product.unit if product else "Nos")
         tax = calculate_line(row.quantity, rate, gst, intra)
         item = InvoiceItem(
+            business_id=business.id,
             invoice_id=invoice.id,
             position=pos,
             product_snapshot=_snapshot(product, ["name", "description", "hsn_code", "unit"]) if product else json.dumps({"name": desc}),

@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -14,15 +15,28 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_business, current_user, require_roles
+from app.api.deps import (
+    RequirePermission,
+    TenantContext,
+    current_business,
+    current_business_context,
+    current_developer,
+    current_token_claims,
+    current_user,
+    get_active_platform_admin,
+    require_roles,
+)
 from app.core.config import get_settings
 from app.core.database import Base, engine, get_db
 from app.core.platform_db import get_platform_db, init_platform_schema
 from app.core.security import (
+    check_db_rate_limit,
     check_login_rate_limit,
+    clear_db_rate_limit,
     clear_failed_logins,
     create_access_token,
     hash_password,
+    record_db_rate_failure,
     record_failed_login,
     verify_password,
 )
@@ -30,7 +44,10 @@ from app.models import (
     AuditLog,
     Business,
     BusinessBackup,
+    BusinessMembership,
     BusinessSettings,
+    BusinessStatus,
+    BusinessSubscription,
     Customer,
     CustomerTransaction,
     EmailOtp,
@@ -41,16 +58,24 @@ from app.models import (
     InvoiceTemplate,
     LoginEvent,
     LoginSecurityState,
+    MembershipRole,
+    MembershipStatus,
     OpeningBalance,
     PasswordResetToken,
     PaymentAllocation,
     PaymentReceipt,
     PaymentStatus,
+    PlatformAdmin,
+    PlatformAuditLog,
     PlatformRegisteredBusiness,
     PlatformRegisteredUser,
     Product,
+    SubscriptionPlan,
+    SubscriptionStatus,
+    SupportAccessSession,
     User,
     UserRole,
+    UserSession,
     VoucherSeries,
     VoucherSeriesKind,
 )
@@ -59,6 +84,7 @@ from app.pdf.statement import render_statement_csv, render_statement_pdf
 from app.schemas import (
     BackupRequestIn,
     BusinessIn,
+    BusinessStatusUpdateIn,
     ChangePasswordIn,
     CustomerIn,
     CustomerOut,
@@ -66,6 +92,8 @@ from app.schemas import (
     FeedbackIn,
     FinancialAdjustmentIn,
     GoogleLoginIn,
+    InvitationAcceptIn,
+    InvitationCreateIn,
     InvoiceCancelIn,
     InvoiceIn,
     OpeningBalanceIn,
@@ -88,6 +116,8 @@ from app.schemas import (
     SettingsProfileIn,
     SettingsSecurityIn,
     SettingsTaxIn,
+    SupportSessionCreateIn,
+    SwitchContextIn,
     ThemePreferenceIn,
     TokenOut,
     UserCreateIn,
@@ -97,7 +127,19 @@ from app.schemas import (
     VoucherSeriesIn,
     VoucherSeriesOut,
 )
-from app.services.audit import log_audit, parse_closed_fys, record_login_event
+from app.services.audit import log_audit, log_platform_audit, parse_closed_fys, record_login_event
+from app.services.invitations import (
+    accept_invitation,
+    create_accountant_invitation,
+    get_member_activity,
+    list_invitations,
+    list_team_members,
+    resend_accountant_invitation,
+    revoke_accountant_invitation,
+    update_member_status,
+    validate_invitation_token,
+)
+from app.services.permissions import ALL_BUSINESS_PERMISSIONS_V1, resolve_permissions, seed_permissions
 from app.services.data_mgmt import (
     export_business_backup,
     export_customers_csv,
@@ -139,12 +181,25 @@ from app.services.payments import (
 )
 from app.services.vouchers import configure_voucher_series
 
-def _ensure_postgres_user_columns() -> None:
+def _ensure_postgres_enums() -> None:
     if engine.dialect.name != "postgresql":
         return
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        conn.execute(text("DO $$ BEGIN CREATE TYPE userrole AS ENUM ('DEVELOPER', 'ADMIN', 'ACCOUNTANT'); EXCEPTION WHEN duplicate_object THEN null; END $$;"))
-        conn.execute(text("ALTER TYPE userrole ADD VALUE IF NOT EXISTS 'DEVELOPER'"))
+        for enum_sql in (
+            "DO $$ BEGIN CREATE TYPE userrole AS ENUM ('DEVELOPER', 'ADMIN', 'ACCOUNTANT'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            "ALTER TYPE userrole ADD VALUE IF NOT EXISTS 'DEVELOPER';",
+            "DO $$ BEGIN CREATE TYPE businessstatus AS ENUM ('ACTIVE', 'SUSPENDED', 'ARCHIVED'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            "DO $$ BEGIN CREATE TYPE membershiprole AS ENUM ('ADMIN', 'ACCOUNTANT'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            "DO $$ BEGIN CREATE TYPE membershipstatus AS ENUM ('ACTIVE', 'DEACTIVATED', 'REVOKED'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            "DO $$ BEGIN CREATE TYPE invitationstatus AS ENUM ('PENDING', 'ACCEPTED', 'EXPIRED', 'REVOKED', 'SEND_FAILED'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            "DO $$ BEGIN CREATE TYPE subscriptionstatus AS ENUM ('TRIALING', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELLED', 'LEGACY_EXEMPT'); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+        ):
+            conn.execute(text(enum_sql))
+
+
+def _ensure_postgres_user_columns() -> None:
+    if engine.dialect.name != "postgresql":
+        return
     stmts = [
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES businesses(id);",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS role userrole NOT NULL DEFAULT 'ADMIN';",
@@ -239,10 +294,114 @@ def _ensure_postgres_user_columns() -> None:
         "CREATE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub);",
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;",
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;",
+        """
+        DO $$
+        DECLARE r record;
+        BEGIN
+          FOR r IN
+            SELECT c.conname
+            FROM pg_constraint c
+            WHERE c.conrelid = 'businesses'::regclass
+              AND c.contype = 'u'
+              AND (SELECT array_agg(a.attname::text ORDER BY x.ord)
+                   FROM unnest(c.conkey) WITH ORDINALITY AS x(attnum, ord)
+                   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = x.attnum) = ARRAY['owner_id']
+          LOOP
+            EXECUTE format('ALTER TABLE businesses DROP CONSTRAINT %I', r.conname);
+          END LOOP;
+        END $$;
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_businesses_owner_id ON businesses (owner_id);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS slug VARCHAR(120);",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS status businessstatus NOT NULL DEFAULT 'ACTIVE';",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS suspended_reason TEXT;",
+        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMP;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_businesses_slug ON businesses (slug);",
+        "UPDATE businesses SET status = CASE WHEN deleted_at IS NOT NULL OR active = FALSE THEN 'ARCHIVED'::businessstatus ELSE 'ACTIVE'::businessstatus END WHERE status = 'ACTIVE'::businessstatus AND (deleted_at IS NOT NULL OR active = FALSE);",
+        "ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES businesses(id);",
+        "UPDATE invoice_items SET business_id = (SELECT invoices.business_id FROM invoices WHERE invoices.id = invoice_items.invoice_id) WHERE business_id IS NULL;",
+        """
+        DO $$ BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='invoice_items' AND column_name='business_id' AND is_nullable='YES')
+             AND NOT EXISTS (SELECT 1 FROM invoice_items WHERE business_id IS NULL) THEN
+            ALTER TABLE invoice_items ALTER COLUMN business_id SET NOT NULL;
+          END IF;
+        END $$;
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_invoice_items_business_id ON invoice_items (business_id);",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_customers_id_biz') THEN ALTER TABLE customers ADD CONSTRAINT uq_customers_id_biz UNIQUE (id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_invoices_id_biz') THEN ALTER TABLE invoices ADD CONSTRAINT uq_invoices_id_biz UNIQUE (id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_payment_receipts_id_biz') THEN ALTER TABLE payment_receipts ADD CONSTRAINT uq_payment_receipts_id_biz UNIQUE (id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_invoice_item_invoice_biz') THEN ALTER TABLE invoice_items ADD CONSTRAINT fk_invoice_item_invoice_biz FOREIGN KEY (invoice_id, business_id) REFERENCES invoices(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_opening_bal_cust_biz') THEN ALTER TABLE opening_balances ADD CONSTRAINT fk_opening_bal_cust_biz FOREIGN KEY (customer_id, business_id) REFERENCES customers(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_payment_cust_biz') THEN ALTER TABLE payment_receipts ADD CONSTRAINT fk_payment_cust_biz FOREIGN KEY (customer_id, business_id) REFERENCES customers(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_alloc_payment_biz') THEN ALTER TABLE payment_allocations ADD CONSTRAINT fk_alloc_payment_biz FOREIGN KEY (payment_receipt_id, business_id) REFERENCES payment_receipts(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_alloc_invoice_biz') THEN ALTER TABLE payment_allocations ADD CONSTRAINT fk_alloc_invoice_biz FOREIGN KEY (invoice_id, business_id) REFERENCES invoices(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_fin_adj_cust_biz') THEN ALTER TABLE financial_adjustments ADD CONSTRAINT fk_fin_adj_cust_biz FOREIGN KEY (customer_id, business_id) REFERENCES customers(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_cust_txn_cust_biz') THEN ALTER TABLE customer_transactions ADD CONSTRAINT fk_cust_txn_cust_biz FOREIGN KEY (customer_id, business_id) REFERENCES customers(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_cust_txn_invoice_biz') THEN ALTER TABLE customer_transactions ADD CONSTRAINT fk_cust_txn_invoice_biz FOREIGN KEY (invoice_id, business_id) REFERENCES invoices(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_cust_txn_payment_biz') THEN ALTER TABLE customer_transactions ADD CONSTRAINT fk_cust_txn_payment_biz FOREIGN KEY (payment_receipt_id, business_id) REFERENCES payment_receipts(id, business_id); END IF; END $$;",
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cust_txn_source_entry') THEN ALTER TABLE customer_transactions DROP CONSTRAINT uq_cust_txn_source_entry; END IF; END $$;",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cust_txn_biz_source_entry') THEN ALTER TABLE customer_transactions ADD CONSTRAINT uq_cust_txn_biz_source_entry UNIQUE (business_id, source_type, source_id, entry_type); END IF; END $$;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_invite_biz_email_pending ON business_invitations (business_id, lower(email)) WHERE status = 'PENDING';",
     ]
     with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(780142008)"))
         for sql in stmts:
             conn.execute(text(sql))
+
+
+def _ensure_postgres_v1_backfill() -> None:
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(780142009)"))
+        conn.execute(
+            text(
+                "INSERT INTO subscription_plans (code, name, price_inr_monthly, price_inr_yearly, features_json, active) "
+                "SELECT 'FREE_LEGACY', 'Founder / Free Legacy', 0, 0, '{\"backups\": true, \"reports\": true}', TRUE "
+                "WHERE NOT EXISTS (SELECT 1 FROM subscription_plans WHERE code = 'FREE_LEGACY')"
+            )
+        )
+        conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        ver = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+        if ver != "0008":
+            conn.execute(
+                text(
+                    "INSERT INTO platform_admins (user_id, is_active, notes) "
+                    "SELECT id, active, 'Migrated in 0008' FROM users "
+                    "WHERE role::text = 'DEVELOPER' AND deleted_at IS NULL "
+                    "ON CONFLICT (user_id) DO NOTHING"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO business_memberships (business_id, user_id, role, status, membership_token_version, permission_profile) "
+                    "SELECT b.id, b.owner_id, 'ADMIN'::membershiprole, "
+                    "CASE WHEN u.active THEN 'ACTIVE'::membershipstatus ELSE 'DEACTIVATED'::membershipstatus END, 1, 'FIXED_V1' "
+                    "FROM businesses b JOIN users u ON u.id = b.owner_id "
+                    "ON CONFLICT (business_id, user_id) DO NOTHING"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO business_memberships (business_id, user_id, role, status, membership_token_version, permission_profile) "
+                    "SELECT u.business_id, u.id, "
+                    "CASE WHEN u.role::text = 'ADMIN' THEN 'ADMIN'::membershiprole ELSE 'ACCOUNTANT'::membershiprole END, "
+                    "CASE WHEN u.active THEN 'ACTIVE'::membershipstatus ELSE 'DEACTIVATED'::membershipstatus END, 1, 'FIXED_V1' "
+                    "FROM users u WHERE u.business_id IS NOT NULL AND u.role::text IN ('ADMIN', 'ACCOUNTANT') "
+                    "ON CONFLICT (business_id, user_id) DO NOTHING"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO business_subscriptions (business_id, plan_id, status) "
+                    "SELECT b.id, (SELECT id FROM subscription_plans WHERE code = 'FREE_LEGACY' LIMIT 1), 'LEGACY_EXEMPT'::subscriptionstatus "
+                    "FROM businesses b ON CONFLICT (business_id) DO NOTHING"
+                )
+            )
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0008')"))
 
 
 def _utc_now_naive() -> datetime:
@@ -302,17 +461,21 @@ def _resolve_frontend_origin(request: Request) -> str:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
+        _ensure_postgres_enums()
         Base.metadata.create_all(bind=engine)
         _ensure_postgres_user_columns()
         init_platform_schema()
+        _ensure_postgres_v1_backfill()
         with next(get_db()) as app_db, next(get_platform_db()) as plat_db:
+            seed_permissions(app_db)
+            app_db.commit()
             for u in app_db.query(User).all():
                 _sync_platform_user(plat_db, u)
             for b in app_db.query(Business).all():
                 owner = app_db.get(User, b.owner_id)
                 _sync_platform_business(plat_db, b, owner.email if owner else "")
     except Exception:
-        pass
+        logging.getLogger("jobills.startup").exception("Startup schema initialization encountered an error")
     yield
 
 
@@ -384,8 +547,123 @@ def request_register_otp(
     return {"otp_sent": True, "email": email, "expires_minutes": 10}
 
 
+def _issue_session_token(
+    db: Session,
+    u: User,
+    role_str: str,
+    context_type: str = "BUSINESS",
+    business_id: int | None = None,
+    membership_token_version: int | None = None,
+    request: Request | None = None,
+) -> str:
+    jti = uuid4().hex
+    now = _utc_now_naive()
+    expires_at = now + timedelta(minutes=get_settings().access_token_expire_minutes)
+    db.add(
+        UserSession(
+            jti=jti,
+            user_id=u.id,
+            business_id=business_id,
+            context_type=context_type,
+            ip_address=request.client.host if (request and request.client) else None,
+            user_agent=(request.headers.get("user-agent") or "")[:255] or None if request else None,
+            expires_at=expires_at,
+        )
+    )
+    db.commit()
+    return create_access_token(
+        str(u.id),
+        u.token_version,
+        role_str,
+        business_id=business_id,
+        membership_token_version=membership_token_version,
+        context_type=context_type,
+        jti=jti,
+    )
+
+
+def _active_memberships_for_user(db: Session, user_id: int) -> list[tuple[BusinessMembership, Business]]:
+    return (
+        db.query(BusinessMembership, Business)
+        .join(Business, BusinessMembership.business_id == Business.id)
+        .filter(
+            BusinessMembership.user_id == user_id,
+            BusinessMembership.status == MembershipStatus.ACTIVE,
+            Business.deleted_at.is_(None),
+        )
+        .order_by(BusinessMembership.id.asc())
+        .all()
+    )
+
+
+def _auth_payload(request: Request, u: User, db: Session) -> dict:
+    is_dev = bool(get_active_platform_admin(db, u.id))
+    all_rows = _active_memberships_for_user(db, u.id)
+    active_rows = [(m, b) for (m, b) in all_rows if b.active and b.status == BusinessStatus.ACTIVE]
+
+    if all_rows and not active_rows and not is_dev:
+        reason = all_rows[0][1].suspended_reason or "Business account is suspended or inactive. Contact support."
+        raise HTTPException(403, reason)
+
+    any_memberships_count = db.query(BusinessMembership).filter_by(user_id=u.id).count()
+    if not is_dev and not active_rows and any_memberships_count > 0:
+        raise HTTPException(403, "Your business access has been deactivated or removed. Contact your business administrator.")
+
+    memberships_out = [
+        {
+            "business_id": b.id,
+            "business_name": b.name,
+            "business_status": b.status.value,
+            "role": m.role.value,
+        }
+        for (m, b) in active_rows
+    ]
+
+    if is_dev:
+        ctx = "DEVELOPER"
+        role_str = "DEVELOPER"
+        bid = None
+        mtv = None
+        needs_setup = False
+    elif active_rows:
+        m, b = active_rows[0]
+        ctx = "BUSINESS"
+        role_str = m.role.value
+        bid = b.id
+        mtv = m.membership_token_version
+        needs_setup = False
+    else:
+        ctx = "BUSINESS"
+        role_str = "ADMIN"
+        bid = None
+        mtv = None
+        needs_setup = True
+
+    token = _issue_session_token(
+        db=db,
+        u=u,
+        role_str=role_str,
+        context_type=ctx,
+        business_id=bid,
+        membership_token_version=mtv,
+        request=request,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "role": role_str,
+        "is_developer": is_dev,
+        "context_type": ctx,
+        "active_business_id": bid,
+        "select_workspace_required": (len(active_rows) > 1 or (is_dev and len(active_rows) > 0)),
+        "memberships": memberships_out,
+        "needs_business_setup": needs_setup,
+    }
+
+
 @app.post("/api/auth/register/verify-otp")
 def verify_register_otp(
+    request: Request,
     data: RegisterOtpVerifyIn,
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
@@ -416,12 +694,11 @@ def verify_register_otp(
         raise HTTPException(400, f"Incorrect verification code ({rec.max_attempts - rec.attempts} attempts left).")
 
     rec.consumed_at = now
-    assigned_role = UserRole.DEVELOPER if email in get_settings().developer_email_set else UserRole.ADMIN
     u = User(
         email=email,
         full_name=rec.full_name,
         password_hash=rec.password_hash,
-        role=assigned_role,
+        role=UserRole.ADMIN,
         active=True,
         auth_provider="email",
         email_verified=True,
@@ -433,9 +710,15 @@ def verify_register_otp(
     platform_db.commit()
     _sync_platform_user(platform_db, u)
 
-    token = create_access_token(str(u.id), u.token_version, u.role.value)
-    needs_setup = False if u.role == UserRole.DEVELOPER else True
-    return {"access_token": token, "token_type": "bearer", "role": u.role.value, "needs_business_setup": needs_setup}
+    token = _issue_session_token(db=db, u=u, role_str="ADMIN", context_type="BUSINESS", request=request)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "role": "ADMIN",
+        "is_developer": False,
+        "context_type": "BUSINESS",
+        "needs_business_setup": True,
+    }
 
 
 @app.post("/api/auth/google")
@@ -455,20 +738,17 @@ def google_login(
         if not u.active:
             record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Account disabled")
             raise HTTPException(403, "User account has been deactivated.")
-        if email in get_settings().developer_email_set and u.role != UserRole.DEVELOPER:
-            u.role = UserRole.DEVELOPER
         if not u.google_sub:
             u.google_sub = info["google_sub"]
         u.email_verified = True
         u.last_login_at = datetime.now(timezone.utc)
         db.commit()
     else:
-        assigned_role = UserRole.DEVELOPER if email in get_settings().developer_email_set else UserRole.ADMIN
         u = User(
             email=email,
             full_name=info["full_name"],
             password_hash=hash_password(secrets.token_urlsafe(32)),
-            role=assigned_role,
+            role=UserRole.ADMIN,
             active=True,
             auth_provider="google",
             email_verified=True,
@@ -482,11 +762,7 @@ def google_login(
 
     record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
     _sync_platform_user(platform_db, u)
-    has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
-    if u.role == UserRole.DEVELOPER:
-        has_biz = True
-    token = create_access_token(str(u.id), u.token_version, u.role.value)
-    return {"access_token": token, "token_type": "bearer", "role": u.role.value, "needs_business_setup": not has_biz}
+    return _auth_payload(request, u, db)
 
 
 @app.post("/api/auth/login")
@@ -516,11 +792,13 @@ def login(
         platform_db.commit()
 
     check_login_rate_limit(rate_key)
+    check_db_rate_limit(platform_db, f"login_ip:{client_ip}", max_attempts=25, window_seconds=300)
 
     u = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
     ua = request.headers.get("user-agent")
     if not u or not verify_password(form.password, u.password_hash):
         record_failed_login(rate_key)
+        record_db_rate_failure(platform_db, f"login_ip:{client_ip}", max_attempts=25, window_seconds=300)
         record_login_event(db, email, False, user=u, ip_address=client_ip, user_agent=ua, failure_reason="Invalid credentials")
 
         if u and u.active:
@@ -549,6 +827,7 @@ def login(
         raise HTTPException(403, "User account has been deactivated or deleted.")
 
     clear_failed_logins(rate_key)
+    clear_db_rate_limit(platform_db, f"login_ip:{client_ip}")
     if sec_state:
         sec_state.consecutive_failures = 0
         sec_state.locked_until = None
@@ -556,22 +835,11 @@ def login(
         sec_state.lock_email_sent_at = None
         platform_db.commit()
 
-    if email in get_settings().developer_email_set and u.role != UserRole.DEVELOPER:
-        u.role = UserRole.DEVELOPER
     u.last_login_at = datetime.now(timezone.utc)
     db.commit()
     record_login_event(db, email, True, user=u, ip_address=client_ip, user_agent=ua)
     _sync_platform_user(platform_db, u)
-
-    has_biz = bool(u.business_id or db.query(Business).filter_by(owner_id=u.id).first())
-    if u.role == UserRole.DEVELOPER:
-        has_biz = True
-    return {
-        "access_token": create_access_token(str(u.id), u.token_version, u.role.value),
-        "token_type": "bearer",
-        "role": u.role.value,
-        "needs_business_setup": not has_biz,
-    }
+    return _auth_payload(request, u, db)
 
 
 def _issue_and_send_reset_link(request: Request, u: User, platform_db: Session) -> dict:
@@ -650,6 +918,7 @@ def confirm_password_reset(
     u.password_hash = hash_password(data.new_password)
     u.auth_provider = "email" if u.auth_provider != "google" else "google"
     u.token_version += 1
+    db.query(UserSession).filter(UserSession.user_id == u.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
     rec.used_at = now
 
     sec_state = platform_db.get(LoginSecurityState, u.email.lower())
@@ -685,29 +954,64 @@ def delete_own_account(
 
     now = _utc_now_naive()
     orig_email = user.email
-    b = db.get(Business, user.business_id) if user.business_id else db.query(Business).filter_by(owner_id=user.id).first()
-    if b:
+    owned_businesses = (
+        db.query(Business)
+        .filter(Business.owner_id == user.id, Business.deleted_at.is_(None))
+        .all()
+    )
+    for b in owned_businesses:
         try:
             export_business_backup(db, b, label="Pre-Account-Deletion Archive", user_id=user.id, persist_record=True)
         except Exception:
             pass
         b.active = False
+        b.status = BusinessStatus.ARCHIVED
         b.deleted_at = now
+        db.query(UserSession).filter(UserSession.business_id == b.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
         log_audit(db, b.id, user, "ACCOUNT_DELETED", "USER", user.id, f"Account {orig_email} deleted by owner")
         _sync_platform_business(platform_db, b, orig_email)
+
+    memberships = db.query(BusinessMembership).filter_by(user_id=user.id).all()
+    for m in memberships:
+        if m.status != MembershipStatus.REVOKED:
+            m.status = MembershipStatus.REVOKED
+            m.deactivated_at = now
+        m.membership_token_version += 1
+    pa = db.get(PlatformAdmin, user.id)
+    if pa:
+        pa.is_active = False
 
     user.active = False
     user.deleted_at = now
     user.token_version += 1
+    db.query(UserSession).filter(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
     user.email = f"{orig_email}.deleted.{user.id}.{int(now.timestamp())}"
     db.commit()
     _sync_platform_user(platform_db, user)
     return {"deleted": True}
 
 
+@app.post("/api/auth/logout")
+def logout_current_session(
+    user: User = Depends(current_user),
+    claims: dict = Depends(current_token_claims),
+    db: Session = Depends(get_db),
+):
+    now = _utc_now_naive()
+    jti = claims.get("jti")
+    if jti:
+        sess = db.get(UserSession, jti)
+        if sess and sess.user_id == user.id and sess.revoked_at is None:
+            sess.revoked_at = now
+            db.commit()
+    return {"logged_out": True}
+
+
 @app.post("/api/auth/logout-all")
 def logout_all_sessions(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    now = _utc_now_naive()
     user.token_version += 1
+    db.query(UserSession).filter(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
     biz_id = user.business_id or (user.business.id if user.business else None)
     if biz_id:
         log_audit(db, biz_id, user, "LOGOUT_ALL_DEVICES", "USER", user.id, "Revoked all active sessions")
@@ -715,17 +1019,91 @@ def logout_all_sessions(user: User = Depends(current_user), db: Session = Depend
     return {"logged_out_all": True}
 
 
+@app.post("/api/auth/switch-context")
+def switch_workspace_context(
+    request: Request,
+    data: SwitchContextIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if data.context_type == "DEVELOPER":
+        if not get_active_platform_admin(db, user.id):
+            raise HTTPException(403, "Developer privileges require an active PlatformAdmin grant")
+        token = _issue_session_token(db=db, u=user, role_str="DEVELOPER", context_type="DEVELOPER", request=request)
+        return {"access_token": token, "token_type": "bearer", "context_type": "DEVELOPER", "role": "DEVELOPER", "business_id": None}
+
+    if data.business_id is None:
+        raise HTTPException(422, "business_id is required when switching to BUSINESS context")
+    membership = db.query(BusinessMembership).filter_by(user_id=user.id, business_id=data.business_id).first()
+    if not membership or membership.status != MembershipStatus.ACTIVE:
+        raise HTTPException(403, "No active membership for the selected business")
+    b = db.get(Business, data.business_id)
+    if not b or b.deleted_at is not None or not b.active or b.status != BusinessStatus.ACTIVE:
+        raise HTTPException(403, "Selected business account is suspended or inactive")
+
+    token = _issue_session_token(
+        db=db,
+        u=user,
+        role_str=membership.role.value,
+        context_type="BUSINESS",
+        business_id=b.id,
+        membership_token_version=membership.membership_token_version,
+        request=request,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "context_type": "BUSINESS",
+        "role": membership.role.value,
+        "business_id": b.id,
+        "business_name": b.name,
+    }
+
+
 @app.get("/api/auth/me")
-def auth_me(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    b = db.get(Business, user.business_id) if user.business_id else db.query(Business).filter_by(owner_id=user.id).first()
-    theme_mode = b.settings.theme_mode if (b and b.settings) else "light"
+def auth_me(
+    user: User = Depends(current_user),
+    claims: dict = Depends(current_token_claims),
+    db: Session = Depends(get_db),
+):
+    is_dev = bool(get_active_platform_admin(db, user.id))
+    ctx_type = claims.get("ctx") or ("DEVELOPER" if is_dev else "BUSINESS")
+    bid = claims.get("bid")
+    all_rows = _active_memberships_for_user(db, user.id)
+    active_rows = [(m, b) for (m, b) in all_rows if b.active and b.status == BusinessStatus.ACTIVE]
+
+    active_membership = None
+    active_biz = None
+    if ctx_type == "BUSINESS":
+        if bid is not None:
+            pair = next(((m, b) for (m, b) in active_rows if b.id == int(bid)), None)
+            if pair:
+                active_membership, active_biz = pair
+        elif len(active_rows) == 1:
+            active_membership, active_biz = active_rows[0]
+
+    role_out = (
+        "DEVELOPER"
+        if (ctx_type == "DEVELOPER" and is_dev)
+        else (active_membership.role.value if active_membership else user.role.value)
+    )
+    perms_out = sorted(resolve_permissions(active_membership)) if active_membership else []
+    theme_mode = active_biz.settings.theme_mode if (active_biz and active_biz.settings) else "light"
     return {
         "id": user.id,
         "email": user.email,
         "full_name": user.full_name,
-        "role": user.role.value,
+        "role": role_out,
+        "is_developer": is_dev,
+        "context_type": ctx_type,
+        "active_business_id": active_biz.id if active_biz else None,
         "active": user.active,
-        "business_id": user.business_id,
+        "business_id": active_biz.id if active_biz else user.business_id,
+        "permissions": perms_out,
+        "memberships": [
+            {"business_id": b.id, "business_name": b.name, "role": m.role.value}
+            for (m, b) in active_rows
+        ],
         "created_at": user.created_at.isoformat() if user.created_at else None,
         "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
         "theme_mode": theme_mode,
@@ -733,26 +1111,65 @@ def auth_me(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 
 @app.post("/api/auth/change-password", response_model=TokenOut)
-def change_password(data: ChangePasswordIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def change_password(
+    request: Request,
+    data: ChangePasswordIn,
+    user: User = Depends(current_user),
+    claims: dict = Depends(current_token_claims),
+    db: Session = Depends(get_db),
+):
     if not verify_password(data.current_password, user.password_hash):
         raise HTTPException(400, "Current password is incorrect")
+    now = _utc_now_naive()
     user.password_hash = hash_password(data.new_password)
     user.token_version += 1
+    db.query(UserSession).filter(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
+
+    ctx_type = claims.get("ctx") or "BUSINESS"
+    bid = claims.get("bid")
+    mtv = claims.get("mtv")
+    role_str = user.role.value
+    if ctx_type == "DEVELOPER" and get_active_platform_admin(db, user.id):
+        role_str = "DEVELOPER"
+        bid = None
+        mtv = None
+    elif bid is not None:
+        m = db.query(BusinessMembership).filter_by(user_id=user.id, business_id=int(bid), status=MembershipStatus.ACTIVE).first()
+        if m:
+            role_str = m.role.value
+            mtv = m.membership_token_version
+            log_audit(db, m.business_id, user, "PASSWORD_CHANGED", "USER", user.id, "Password updated by user")
     db.commit()
-    return TokenOut(access_token=create_access_token(str(user.id), user.token_version, user.role.value))
+    token = _issue_session_token(
+        db=db,
+        u=user,
+        role_str=role_str,
+        context_type=ctx_type,
+        business_id=int(bid) if bid is not None else None,
+        membership_token_version=int(mtv) if mtv is not None else None,
+        request=request,
+    )
+    return TokenOut(access_token=token)
 
 
 @app.post("/api/business")
 def create_business(
+    request: Request,
     data: BusinessIn,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
-    if db.query(Business).filter_by(owner_id=user.id).first() or user.business_id:
-        raise HTTPException(409, "Business already configured")
+    is_dev = bool(get_active_platform_admin(db, user.id))
+    has_existing_biz = bool(
+        db.query(BusinessMembership).filter_by(user_id=user.id).first()
+        or db.query(Business).filter_by(owner_id=user.id).first()
+    )
+    if has_existing_biz and not is_dev:
+        raise HTTPException(409, "Business or membership already exists for this account")
     b = Business(
         owner_id=user.id,
+        status=BusinessStatus.ACTIVE,
         **data.model_dump(
             exclude={
                 "bank_name",
@@ -769,9 +1186,38 @@ def create_business(
     )
     db.add(b)
     db.flush()
-    user.business_id = b.id
-    if user.role != UserRole.DEVELOPER:
+    if not user.business_id:
+        user.business_id = b.id
+    if not is_dev:
         user.role = UserRole.ADMIN
+    db.add(
+        BusinessMembership(
+            business_id=b.id,
+            user_id=user.id,
+            role=MembershipRole.ADMIN,
+            status=MembershipStatus.ACTIVE,
+            membership_token_version=1,
+            permission_profile="FIXED_V1",
+        )
+    )
+    seed_permissions(db)
+    free_plan = db.query(SubscriptionPlan).filter_by(code="FREE_LEGACY").first()
+    if not free_plan:
+        free_plan = SubscriptionPlan(
+            code="FREE_LEGACY",
+            name="Founder / Free Legacy",
+            features_json='{"backups": true, "reports": true}',
+            active=True,
+        )
+        db.add(free_plan)
+        db.flush()
+    db.add(
+        BusinessSubscription(
+            business_id=b.id,
+            plan_id=free_plan.id,
+            status=SubscriptionStatus.LEGACY_EXEMPT,
+        )
+    )
     fy = date_to_fy_short(date.today())
     prefix = (data.invoice_prefix or "GST").strip().upper()
     db.add(
@@ -795,12 +1241,24 @@ def create_business(
     db.refresh(b)
     _sync_platform_user(platform_db, user)
     _sync_platform_business(platform_db, b, user.email)
-    return {"id": b.id, "name": b.name}
+    scoped_token = _issue_session_token(
+        db=db,
+        u=user,
+        role_str="ADMIN",
+        context_type="BUSINESS",
+        business_id=b.id,
+        membership_token_version=1,
+        request=request,
+    )
+    return {"id": b.id, "name": b.name, "access_token": scoped_token}
 
 
 @app.get("/api/business")
-def get_business(user: User = Depends(current_user), b: Business = Depends(current_business)):
+def get_business(ctx: TenantContext = Depends(current_business_context)):
+    b = ctx.business
+    user = ctx.user
     s = b.settings
+    role_out = ctx.membership.role.value if ctx.membership else ("DEVELOPER_SUPPORT" if ctx.is_support_mode else user.role.value)
     return {
         "id": b.id,
         "name": b.name,
@@ -810,11 +1268,13 @@ def get_business(user: User = Depends(current_user), b: Business = Depends(curre
         "state_code": b.state_code,
         "phone": b.phone,
         "email": b.email,
+        "status": b.status.value,
+        "support_mode": ctx.is_support_mode,
         "user": {
             "id": user.id,
             "full_name": user.full_name,
             "email": user.email,
-            "role": user.role.value,
+            "role": role_out,
         },
         "settings": {
             "bank_name": s.bank_name if s else None,
@@ -829,26 +1289,38 @@ def get_business(user: User = Depends(current_user), b: Business = Depends(curre
     }
 
 
-def _assert_user_manage_allowed(actor: User, target: User, new_role: UserRole | None = None, new_active: bool | None = None) -> None:
-    if target.role == UserRole.DEVELOPER:
+def _assert_user_manage_allowed(
+    db: Session,
+    actor_ctx: TenantContext,
+    target: User,
+    target_membership: BusinessMembership | None,
+    new_role: UserRole | None = None,
+    new_active: bool | None = None,
+) -> None:
+    actor = actor_ctx.user
+    is_target_dev = bool(get_active_platform_admin(db, target.id))
+    target_role = target_membership.role.value if target_membership else target.role.value
+    actor_role = actor_ctx.membership.role.value if actor_ctx.membership else actor.role.value
+
+    if is_target_dev:
         if new_role is not None and new_role != UserRole.DEVELOPER:
             raise HTTPException(403, "Cannot change the Developer role")
-        if new_active is False:
-            raise HTTPException(403, "Cannot deactivate the Developer account")
+        if new_active is False and actor.id != target.id:
+            raise HTTPException(403, "Only the Developer can manage the Developer account")
         if actor.id != target.id:
             raise HTTPException(403, "Only the Developer can manage the Developer account")
-    if new_role == UserRole.DEVELOPER and target.role != UserRole.DEVELOPER:
+    if new_role == UserRole.DEVELOPER:
         raise HTTPException(403, "Cannot promote a user to Developer")
-    if actor.role == UserRole.ADMIN:
-        if target.role in (UserRole.DEVELOPER, UserRole.ADMIN) and target.id != actor.id:
-            raise HTTPException(403, "Admin cannot modify Developer or another Business Owner")
-        if new_role == UserRole.ADMIN and target.role != UserRole.ADMIN:
-            raise HTTPException(403, "Only Developer can assign Admin role")
+    if actor_role == "ADMIN":
+        if target_role == "ADMIN" and target.id != actor.id:
+            raise HTTPException(403, "Admin cannot modify another Business Owner")
+        if new_role == UserRole.ADMIN and target_role != "ADMIN":
+            raise HTTPException(403, "Cannot assign Admin role through team management")
 
 
 @app.get("/api/developer/accounts")
 def developer_list_all_accounts(
-    _: User = Depends(require_roles(UserRole.DEVELOPER)),
+    _: User = Depends(current_developer),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
@@ -857,7 +1329,9 @@ def developer_list_all_accounts(
     cust_counts = dict(db.query(Customer.business_id, func.count(Customer.id)).group_by(Customer.business_id).all())
     prod_counts = dict(db.query(Product.business_id, func.count(Product.id)).group_by(Product.business_id).all())
     users = db.query(User).order_by(User.id.desc()).all()
+    pa_ids = {pa.user_id for pa in db.query(PlatformAdmin).filter_by(is_active=True).all()}
     feedback = platform_db.query(FeedbackEntry).order_by(FeedbackEntry.id.desc()).limit(50).all()
+    audit_logs = platform_db.query(PlatformAuditLog).order_by(PlatformAuditLog.id.desc()).limit(50).all()
     return {
         "businesses": [
             {
@@ -866,6 +1340,8 @@ def developer_list_all_accounts(
                 "gstin": b.gstin,
                 "state": b.state,
                 "business_type": b.business_type,
+                "status": b.status.value,
+                "suspended_reason": b.suspended_reason,
                 "active": b.active,
                 "deleted_at": b.deleted_at.isoformat() if b.deleted_at else None,
                 "owner_id": b.owner_id,
@@ -882,7 +1358,8 @@ def developer_list_all_accounts(
                 "id": u.id,
                 "email": u.email,
                 "full_name": u.full_name,
-                "role": u.role.value,
+                "role": "DEVELOPER" if u.id in pa_ids else u.role.value,
+                "is_developer": u.id in pa_ids,
                 "business_id": u.business_id,
                 "auth_provider": u.auth_provider,
                 "active": u.active,
@@ -904,13 +1381,26 @@ def developer_list_all_accounts(
             }
             for f in feedback
         ],
+        "platform_audit_logs": [
+            {
+                "id": a.id,
+                "actor_user_id": a.actor_user_id,
+                "target_business_id": a.target_business_id,
+                "action": a.action,
+                "entity_type": a.entity_type,
+                "details": a.details,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            }
+            for a in audit_logs
+        ],
     }
 
 
 @app.post("/api/developer/users/{user_id}/toggle-active")
 def developer_toggle_user_active(
     user_id: int,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER)),
+    request: Request,
+    actor: User = Depends(current_developer),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
@@ -921,17 +1411,173 @@ def developer_toggle_user_active(
         raise HTTPException(400, "Cannot deactivate your own Developer account")
     target.active = not target.active
     target.token_version += 1
+    if not target.active:
+        now = _utc_now_naive()
+        db.query(UserSession).filter(UserSession.user_id == target.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
     db.commit()
     _sync_platform_user(platform_db, target)
+    log_platform_audit(
+        platform_db,
+        actor_user_id=actor.id,
+        actor_role="DEVELOPER",
+        action="PLATFORM_USER_STATUS_CHANGED",
+        entity_type="USER",
+        entity_id=target.id,
+        details=f"Toggled user {target.email} active={target.active}",
+        ip_address=request.client.host if request.client else None,
+        commit=True,
+    )
     return {"id": target.id, "active": target.active}
+
+
+@app.post("/api/developer/businesses/{business_id}/status")
+def developer_update_business_status(
+    business_id: int,
+    data: BusinessStatusUpdateIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    b = db.get(Business, business_id)
+    if not b:
+        raise HTTPException(404, "Business not found")
+    next_status = BusinessStatus(data.status)
+    prev_status = b.status.value
+    now = _utc_now_naive()
+    b.status = next_status
+    b.active = next_status == BusinessStatus.ACTIVE
+    if next_status == BusinessStatus.SUSPENDED:
+        b.suspended_reason = (data.reason or "Suspended by platform administrator").strip()
+        b.suspended_at = now
+        db.query(UserSession).filter(UserSession.business_id == b.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
+    elif next_status == BusinessStatus.ACTIVE:
+        b.suspended_reason = None
+        b.suspended_at = None
+        b.deleted_at = None
+    elif next_status == BusinessStatus.ARCHIVED:
+        b.deleted_at = now
+        db.query(UserSession).filter(UserSession.business_id == b.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
+
+    owner = db.get(User, b.owner_id)
+    db.commit()
+    _sync_platform_business(platform_db, b, owner.email if owner else "")
+    log_platform_audit(
+        platform_db,
+        actor_user_id=actor.id,
+        actor_role="DEVELOPER",
+        action="BUSINESS_STATUS_CHANGED",
+        entity_type="BUSINESS",
+        entity_id=b.id,
+        target_business_id=b.id,
+        details=f"Changed {b.name} status {prev_status} -> {next_status.value}",
+        before_values={"status": prev_status},
+        after_values={"status": next_status.value, "reason": b.suspended_reason},
+        ip_address=request.client.host if request.client else None,
+        commit=True,
+    )
+    return {"id": b.id, "status": b.status.value, "active": b.active}
+
+
+@app.post("/api/developer/support-sessions")
+def create_support_session(
+    data: SupportSessionCreateIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    b = db.get(Business, data.business_id)
+    if not b:
+        raise HTTPException(404, "Business not found")
+    now = _utc_now_naive()
+    expires = now + timedelta(minutes=data.duration_minutes)
+    sess = SupportAccessSession(
+        developer_user_id=actor.id,
+        business_id=b.id,
+        reason=data.reason.strip(),
+        expires_at=expires,
+    )
+    db.add(sess)
+    db.commit()
+    db.refresh(sess)
+    log_platform_audit(
+        platform_db,
+        actor_user_id=actor.id,
+        actor_role="DEVELOPER",
+        action="SUPPORT_ACCESS_GRANTED",
+        entity_type="SUPPORT_SESSION",
+        entity_id=sess.id,
+        target_business_id=b.id,
+        details=f"Granted {data.duration_minutes}m read-only support access: {sess.reason}",
+        ip_address=request.client.host if request.client else None,
+        commit=True,
+    )
+    return {
+        "id": sess.id,
+        "business_id": sess.business_id,
+        "expires_at": sess.expires_at.isoformat(),
+        "read_only": True,
+    }
+
+
+@app.post("/api/developer/support-sessions/{session_id}/revoke")
+def revoke_support_session(
+    session_id: int,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    sess = db.get(SupportAccessSession, session_id)
+    if not sess or sess.developer_user_id != actor.id:
+        raise HTTPException(404, "Support session not found")
+    sess.revoked_at = _utc_now_naive()
+    db.commit()
+    log_platform_audit(
+        platform_db,
+        actor_user_id=actor.id,
+        actor_role="DEVELOPER",
+        action="SUPPORT_ACCESS_REVOKED",
+        entity_type="SUPPORT_SESSION",
+        entity_id=sess.id,
+        target_business_id=sess.business_id,
+        details="Revoked support access session early",
+        ip_address=request.client.host if request.client else None,
+        commit=True,
+    )
+    return {"revoked": True, "id": sess.id}
 
 
 @app.get("/api/users", response_model=list[UserOut])
 def list_users(
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    member_rows = (
+        db.query(BusinessMembership, User)
+        .join(User, BusinessMembership.user_id == User.id)
+        .filter(BusinessMembership.business_id == b.id)
+        .order_by(User.id.asc())
+        .all()
+    )
+    if member_rows:
+        out = []
+        for m, u in member_rows:
+            out.append(
+                {
+                    "id": u.id,
+                    "email": u.email,
+                    "full_name": u.full_name,
+                    "role": UserRole(m.role.value),
+                    "active": (m.status == MembershipStatus.ACTIVE and u.active),
+                    "business_id": b.id,
+                    "created_at": u.created_at,
+                    "last_login_at": u.last_login_at,
+                }
+            )
+        return out
     return (
         db.query(User)
         .filter(or_(User.business_id == b.id, User.id == b.owner_id))
@@ -943,14 +1589,15 @@ def list_users(
 @app.post("/api/users", response_model=UserOut)
 def create_user(
     data: UserCreateIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     if data.role == UserRole.DEVELOPER:
         raise HTTPException(403, "Cannot create another Developer account")
-    if actor.role == UserRole.ADMIN and data.role != UserRole.ACCOUNTANT:
+    if ctx.membership and ctx.membership.role == MembershipRole.ADMIN and data.role != UserRole.ACCOUNTANT:
         raise HTTPException(403, "Business Owner (Admin) can only create Accountant (Manager) accounts")
     email = data.email.strip().lower()
     if db.query(User).filter(func.lower(User.email) == email).first():
@@ -969,6 +1616,17 @@ def create_user(
     )
     db.add(u)
     db.flush()
+    db.add(
+        BusinessMembership(
+            business_id=b.id,
+            user_id=u.id,
+            role=MembershipRole(data.role.value),
+            status=MembershipStatus.ACTIVE,
+            membership_token_version=1,
+            permission_profile="FIXED_V1",
+            invited_by_user_id=actor.id,
+        )
+    )
     log_audit(db, b.id, actor, "USER_CREATED", "USER", u.id, f"Created user {u.email} with role {u.role.value}", new_values={"email": u.email, "role": u.role.value})
     db.commit()
     db.refresh(u)
@@ -980,61 +1638,300 @@ def create_user(
 def update_user(
     user_id: int,
     data: UserUpdateIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
-    target = (
-        db.query(User)
-        .filter(User.id == user_id, or_(User.business_id == b.id, User.id == b.owner_id))
-        .first()
-    )
-    if not target:
+    actor = ctx.user
+    b = ctx.business
+    membership = db.query(BusinessMembership).filter_by(business_id=b.id, user_id=user_id).first()
+    target = db.get(User, user_id)
+    if not target or (not membership and target.business_id != b.id and b.owner_id != target.id):
         raise HTTPException(404, "User not found")
     if target.id == actor.id and data.active is False:
         raise HTTPException(400, "Cannot deactivate your own account")
-    _assert_user_manage_allowed(actor, target, new_role=data.role, new_active=data.active)
+    _assert_user_manage_allowed(db, ctx, target, membership, new_role=data.role, new_active=data.active)
 
-    invalidate_tokens = False
+    now = _utc_now_naive()
+    invalidate_membership = False
     if data.full_name is not None:
         target.full_name = data.full_name.strip()
-    if data.role is not None and data.role != target.role:
-        target.role = data.role
-        invalidate_tokens = True
-    if data.active is not None and data.active != target.active:
-        target.active = data.active
-        invalidate_tokens = True
-    if invalidate_tokens:
-        target.token_version += 1
-    log_audit(db, b.id, actor, "USER_UPDATED", "USER", target.id, f"Updated user {target.email}", new_values={"role": target.role.value, "active": target.active})
+    if data.role is not None:
+        if data.role == UserRole.DEVELOPER:
+            raise HTTPException(403, "Cannot assign Developer role")
+        if membership and membership.role.value != data.role.value:
+            membership.role = MembershipRole(data.role.value)
+            invalidate_membership = True
+        other_memberships = (
+            db.query(BusinessMembership)
+            .filter(BusinessMembership.user_id == target.id, BusinessMembership.business_id != b.id)
+            .count()
+        )
+        if other_memberships == 0:
+            target.role = data.role
+    if data.active is not None:
+        next_status = MembershipStatus.ACTIVE if data.active else MembershipStatus.DEACTIVATED
+        if membership and membership.status != next_status:
+            membership.status = next_status
+            membership.deactivated_at = None if data.active else now
+            invalidate_membership = True
+
+    if invalidate_membership:
+        if membership:
+            membership.membership_token_version += 1
+        db.query(UserSession).filter(
+            UserSession.user_id == target.id,
+            UserSession.business_id == b.id,
+            UserSession.revoked_at.is_(None),
+        ).update({"revoked_at": now})
+
+    log_audit(
+        db,
+        b.id,
+        actor,
+        "USER_UPDATED",
+        "USER",
+        target.id,
+        f"Updated membership for {target.email}",
+        new_values={"role": membership.role.value if membership else target.role.value, "active": membership.status == MembershipStatus.ACTIVE if membership else target.active},
+    )
     db.commit()
     db.refresh(target)
     _sync_platform_user(platform_db, target)
-    return target
+    return {
+        "id": target.id,
+        "email": target.email,
+        "full_name": target.full_name,
+        "role": UserRole(membership.role.value) if membership else target.role,
+        "active": (membership.status == MembershipStatus.ACTIVE and target.active) if membership else target.active,
+        "business_id": b.id,
+        "created_at": target.created_at,
+        "last_login_at": target.last_login_at,
+    }
 
 
 @app.post("/api/users/{user_id}/reset-password")
 def reset_user_password(
     user_id: int,
     data: UserResetPasswordIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
     db: Session = Depends(get_db),
 ):
-    target = (
-        db.query(User)
-        .filter(User.id == user_id, or_(User.business_id == b.id, User.id == b.owner_id))
-        .first()
-    )
-    if not target:
+    actor = ctx.user
+    b = ctx.business
+    membership = db.query(BusinessMembership).filter_by(business_id=b.id, user_id=user_id).first()
+    target = db.get(User, user_id)
+    if not target or (not membership and target.business_id != b.id and b.owner_id != target.id):
         raise HTTPException(404, "User not found")
-    _assert_user_manage_allowed(actor, target)
+    _assert_user_manage_allowed(db, ctx, target, membership)
+    other_memberships = (
+        db.query(BusinessMembership)
+        .filter(BusinessMembership.user_id == target.id, BusinessMembership.business_id != b.id)
+        .count()
+    )
+    if other_memberships > 0 or get_active_platform_admin(db, target.id):
+        raise HTTPException(
+            403,
+            "Cannot reset password directly for a user belonging to multiple businesses or platform administration.",
+        )
+    now = _utc_now_naive()
     target.password_hash = hash_password(data.new_password)
     target.token_version += 1
+    db.query(UserSession).filter(UserSession.user_id == target.id, UserSession.revoked_at.is_(None)).update({"revoked_at": now})
     log_audit(db, b.id, actor, "USER_PASSWORD_RESET", "USER", target.id, f"Reset password for {target.email}")
     db.commit()
     return {"updated": True, "id": target.id}
+
+
+@app.get("/api/team/invitations")
+def team_list_invitations(
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+):
+    return list_invitations(db, ctx.business.id)
+
+
+@app.post("/api/team/invitations")
+def team_create_invitation(
+    data: InvitationCreateIn,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    client_ip = request.client.host if request.client else None
+    return create_accountant_invitation(
+        db=db,
+        platform_db=platform_db,
+        business=ctx.business,
+        actor=ctx.user,
+        raw_email=data.email,
+        frontend_origin=_resolve_frontend_origin(request),
+        ip_address=client_ip,
+    )
+
+
+@app.post("/api/team/invitations/{invitation_id}/resend")
+def team_resend_invitation(
+    invitation_id: int,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    client_ip = request.client.host if request.client else None
+    return resend_accountant_invitation(
+        db=db,
+        platform_db=platform_db,
+        business=ctx.business,
+        actor=ctx.user,
+        invitation_id=invitation_id,
+        frontend_origin=_resolve_frontend_origin(request),
+        ip_address=client_ip,
+    )
+
+
+@app.post("/api/team/invitations/{invitation_id}/revoke")
+def team_revoke_invitation(
+    invitation_id: int,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+):
+    client_ip = request.client.host if request.client else None
+    return revoke_accountant_invitation(
+        db=db,
+        business=ctx.business,
+        actor=ctx.user,
+        invitation_id=invitation_id,
+        ip_address=client_ip,
+    )
+
+
+@app.get("/api/team/members")
+def team_list_members(
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+):
+    return list_team_members(db, ctx.business.id)
+
+
+@app.get("/api/team/members/{membership_id}/activity")
+def team_member_activity(
+    membership_id: int,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+):
+    return get_member_activity(db, ctx.business.id, membership_id)
+
+
+@app.post("/api/team/members/{membership_id}/deactivate")
+def team_deactivate_member(
+    membership_id: int,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_member_status(
+        db=db,
+        platform_db=platform_db,
+        business_id=ctx.business.id,
+        membership_id=membership_id,
+        actor=ctx.user,
+        target_status=MembershipStatus.DEACTIVATED,
+        sync_user_fn=_sync_platform_user,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.post("/api/team/members/{membership_id}/reactivate")
+def team_reactivate_member(
+    membership_id: int,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_member_status(
+        db=db,
+        platform_db=platform_db,
+        business_id=ctx.business.id,
+        membership_id=membership_id,
+        actor=ctx.user,
+        target_status=MembershipStatus.ACTIVE,
+        sync_user_fn=_sync_platform_user,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.delete("/api/team/members/{membership_id}")
+def team_remove_member(
+    membership_id: int,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("team.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_member_status(
+        db=db,
+        platform_db=platform_db,
+        business_id=ctx.business.id,
+        membership_id=membership_id,
+        actor=ctx.user,
+        target_status=MembershipStatus.REVOKED,
+        sync_user_fn=_sync_platform_user,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.get("/api/invitations/validate")
+def public_validate_invitation(
+    request: Request,
+    token: str = Query(..., min_length=20),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    return validate_invitation_token(db=db, platform_db=platform_db, raw_token=token, client_ip=client_ip)
+
+
+@app.post("/api/invitations/accept")
+def public_accept_invitation(
+    request: Request,
+    data: InvitationAcceptIn,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    user, b, membership = accept_invitation(
+        db=db,
+        platform_db=platform_db,
+        raw_token=data.token,
+        full_name=data.full_name,
+        password=data.password,
+        id_token=data.id_token,
+        client_ip=client_ip,
+    )
+    _sync_platform_user(platform_db, user)
+    scoped_token = _issue_session_token(
+        db=db,
+        u=user,
+        role_str=membership.role.value,
+        context_type="BUSINESS",
+        business_id=b.id,
+        membership_token_version=membership.membership_token_version,
+        request=request,
+    )
+    return {
+        "accepted": True,
+        "access_token": scoped_token,
+        "token_type": "bearer",
+        "role": membership.role.value,
+        "business_id": b.id,
+        "business_name": b.name,
+        "context_type": "BUSINESS",
+    }
 
 
 @app.get("/api/dashboard")
@@ -1044,13 +1941,12 @@ def dashboard(
     to_date: date | None = None,
     financial_year: str | None = None,
     chart_range: str = "fy",
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("dashboard.read")),
     db: Session = Depends(get_db),
 ):
     return get_dashboard_data(
         db=db,
-        business=b,
+        business=ctx.business,
         period=period,
         from_date=from_date,
         to_date=to_date,
@@ -1060,17 +1956,24 @@ def dashboard(
 
 
 @app.get("/api/financial-years")
-def list_financial_years(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def list_financial_years(
+    ctx: TenantContext = Depends(RequirePermission("invoices.read")),
+    db: Session = Depends(get_db),
+):
+    b = ctx.business
     txn_fys = [r[0] for r in db.query(CustomerTransaction.financial_year).filter_by(business_id=b.id).distinct().all()]
     series_fys = [r[0] for r in db.query(VoucherSeries.financial_year).filter_by(business_id=b.id).distinct().all()]
     return available_financial_years(extra_fys=txn_fys + series_fys)
 
 
 @app.get("/api/voucher-series", response_model=list[VoucherSeriesOut])
-def list_voucher_series(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def list_voucher_series(
+    ctx: TenantContext = Depends(RequirePermission("invoices.read")),
+    db: Session = Depends(get_db),
+):
     return (
         db.query(VoucherSeries)
-        .filter_by(business_id=b.id)
+        .filter_by(business_id=ctx.business.id)
         .order_by(VoucherSeries.series_kind.asc(), VoucherSeries.financial_year.desc(), VoucherSeries.id.desc())
         .all()
     )
@@ -1079,13 +1982,12 @@ def list_voucher_series(b: Business = Depends(current_business), db: Session = D
 @app.post("/api/voucher-series", response_model=VoucherSeriesOut)
 def upsert_voucher_series(
     data: VoucherSeriesIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
     return configure_voucher_series(
         db=db,
-        business=b,
+        business=ctx.business,
         series_kind=data.series_kind,
         prefix=data.prefix,
         financial_year=data.financial_year,
@@ -1097,21 +1999,21 @@ def upsert_voucher_series(
 
 @app.get("/api/business/template")
 def get_template(
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
-    t = db.get(InvoiceTemplate, b.id)
+    t = db.get(InvoiceTemplate, ctx.business.id)
     return {"uploaded": bool(t), "filename": t.original_filename if t else None, "mode": "custom" if t else "jobills-default"}
 
 
 @app.post("/api/business/template")
 async def upload_template(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     if file.content_type != "application/pdf" or not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(422, "Upload a PDF invoice template")
     content = await file.read()
@@ -1147,10 +2049,11 @@ async def upload_template(
 
 @app.delete("/api/business/template")
 def delete_template(
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     existing = db.get(InvoiceTemplate, b.id)
     if existing:
         db.delete(existing)
@@ -1160,18 +2063,21 @@ def delete_template(
 
 
 @app.get("/api/products", response_model=list[ProductOut])
-def products(q: str = "", b: Business = Depends(current_business), db: Session = Depends(get_db)):
-    return db.query(Product).filter(Product.business_id == b.id, Product.name.ilike(f"%{q}%")).order_by(Product.name).all()
+def products(
+    q: str = "",
+    ctx: TenantContext = Depends(RequirePermission("products.read")),
+    db: Session = Depends(get_db),
+):
+    return db.query(Product).filter(Product.business_id == ctx.business.id, Product.name.ilike(f"%{q}%")).order_by(Product.name).all()
 
 
 @app.post("/api/products", response_model=ProductOut)
 def add_product(
     data: ProductIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("products.manage")),
     db: Session = Depends(get_db),
 ):
-    p = Product(business_id=b.id, **data.model_dump())
+    p = Product(business_id=ctx.business.id, **data.model_dump())
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -1182,11 +2088,10 @@ def add_product(
 def update_product(
     product_id: int,
     data: ProductIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("products.manage")),
     db: Session = Depends(get_db),
 ):
-    p = db.query(Product).filter_by(id=product_id, business_id=b.id).first()
+    p = db.query(Product).filter_by(id=product_id, business_id=ctx.business.id).first()
     if not p:
         raise HTTPException(404, "Product not found")
     for k, v in data.model_dump().items():
@@ -1206,7 +2111,11 @@ def _infer_area_from_address(billing_address: str | None, state: str | None = No
 
 
 @app.get("/api/customers/areas")
-def customer_areas(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def customer_areas(
+    ctx: TenantContext = Depends(RequirePermission("customers.read")),
+    db: Session = Depends(get_db),
+):
+    b = ctx.business
     customers_list = db.query(Customer).filter(Customer.business_id == b.id).all()
     areas_set: set[str] = set()
     dirty = False
@@ -1230,9 +2139,10 @@ def customers(
     q: str = "",
     area: str = "",
     active_only: bool = False,
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     cq = db.query(Customer).filter(Customer.business_id == b.id, Customer.company_name.ilike(f"%{q}%"))
     if area and area.upper() != "ALL":
         cq = cq.filter(Customer.area == area)
@@ -1244,10 +2154,10 @@ def customers(
 @app.post("/api/customers", response_model=CustomerOut)
 def add_customer(
     data: CustomerIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.create")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     payload = data.model_dump()
     if not (payload.get("area") or "").strip():
         payload["area"] = _infer_area_from_address(payload.get("billing_address"), payload.get("state"))
@@ -1262,10 +2172,10 @@ def add_customer(
 def update_customer(
     customer_id: int,
     data: CustomerIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.update")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -1283,11 +2193,10 @@ def update_customer(
 @app.post("/api/customers/{customer_id}/deactivate", response_model=CustomerOut)
 def deactivate_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.delete")),
     db: Session = Depends(get_db),
 ):
-    c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
+    c = db.query(Customer).filter_by(id=customer_id, business_id=ctx.business.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
     c.active = False
@@ -1300,11 +2209,10 @@ def deactivate_customer(
 @app.post("/api/customers/{customer_id}/activate", response_model=CustomerOut)
 def activate_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.delete")),
     db: Session = Depends(get_db),
 ):
-    c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
+    c = db.query(Customer).filter_by(id=customer_id, business_id=ctx.business.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
     c.active = True
@@ -1317,10 +2225,10 @@ def activate_customer(
 @app.delete("/api/customers/{customer_id}")
 def delete_customer(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("customers.delete")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     c = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not c:
         raise HTTPException(404, "Customer not found")
@@ -1347,19 +2255,18 @@ def delete_customer(
 def set_opening_balance(
     customer_id: int,
     data: OpeningBalanceIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("opening_balance.manage")),
     db: Session = Depends(get_db),
 ):
     return record_opening_balance(
         db=db,
-        business=b,
+        business=ctx.business,
         customer_id=customer_id,
         amount=data.amount,
         balance_type=data.balance_type,
         effective_date=data.effective_date,
         narration=data.narration,
-        user=user,
+        user=ctx.user,
     )
 
 
@@ -1367,20 +2274,19 @@ def set_opening_balance(
 def add_adjustment(
     customer_id: int,
     data: FinancialAdjustmentIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("adjustments.manage")),
     db: Session = Depends(get_db),
 ):
     adj = record_adjustment(
         db=db,
-        business=b,
+        business=ctx.business,
         customer_id=customer_id,
         adjustment_date=data.adjustment_date,
         adjustment_type=data.adjustment_type,
         debit_amount=data.debit_amount,
         credit_amount=data.credit_amount,
         reason=data.reason,
-        user=user,
+        user=ctx.user,
     )
     return {
         "id": adj.id,
@@ -1401,13 +2307,12 @@ def customer_ledger(
     transaction_type: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=500),
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("ledger.read")),
     db: Session = Depends(get_db),
 ):
     return get_customer_ledger(
         db=db,
-        business_id=b.id,
+        business_id=ctx.business.id,
         customer_id=customer_id,
         from_date=from_date,
         to_date=to_date,
@@ -1427,10 +2332,10 @@ def customer_statement_pdf(
     financial_year: str | None = None,
     voucher_type: str | None = None,
     transaction_type: str | None = None,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("ledger.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     ledger = get_customer_ledger(
         db=db,
         business_id=b.id,
@@ -1456,10 +2361,10 @@ def customer_statement_csv(
     financial_year: str | None = None,
     voucher_type: str | None = None,
     transaction_type: str | None = None,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("ledger.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     ledger = get_customer_ledger(
         db=db,
         business_id=b.id,
@@ -1480,10 +2385,10 @@ def customer_statement_csv(
 @app.get("/api/customers/{customer_id}/outstanding-invoices")
 def customer_outstanding_invoices(
     customer_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("ledger.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     customer = db.query(Customer).filter_by(id=customer_id, business_id=b.id).first()
     if not customer:
         raise HTTPException(404, "Customer not found")
@@ -1512,20 +2417,20 @@ def customer_outstanding_invoices(
 @app.post("/api/invoices")
 def create_invoice(
     data: InvoiceIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("invoices.create")),
     db: Session = Depends(get_db),
 ):
-    return {"id": create_draft(db, b, data, user=user).id}
+    return {"id": create_draft(db, ctx.business, data, user=ctx.user).id}
 
 
 @app.post("/api/invoices/{invoice_id}/issue")
 def issue_invoice(
     invoice_id: int,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN, UserRole.ACCOUNTANT)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("invoices.create")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    user = ctx.user
     i = issue(db, b, invoice_id, user=user)
     log_audit(db, b.id, user, "INVOICE_ISSUED", "INVOICE", i.id, f"Issued invoice {i.number}", commit=True)
     return {
@@ -1542,10 +2447,11 @@ def issue_invoice(
 def cancel_issued_invoice(
     invoice_id: int,
     data: InvoiceCancelIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("invoices.cancel")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    user = ctx.user
     i = cancel_invoice(db, b, invoice_id, data.reason, user=user)
     log_audit(db, b.id, user, "INVOICE_CANCELLED", "INVOICE", i.id, f"Cancelled invoice {i.number}: {data.reason}", commit=True)
     return {"id": i.id, "number": i.number, "status": i.status, "cancellation_reason": i.cancellation_reason}
@@ -1560,9 +2466,10 @@ def invoices(
     to_date: date | None = None,
     financial_year: str | None = None,
     q: str = "",
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("invoices.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     iq = db.query(Invoice).filter_by(business_id=b.id)
     if customer_id is not None:
         iq = iq.filter(Invoice.customer_id == customer_id)
@@ -1648,8 +2555,12 @@ def invoices(
 
 
 @app.get("/api/invoices/{invoice_id}")
-def invoice_detail(invoice_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
-    inv = db.query(Invoice).filter_by(id=invoice_id, business_id=b.id).first()
+def invoice_detail(
+    invoice_id: int,
+    ctx: TenantContext = Depends(RequirePermission("invoices.read")),
+    db: Session = Depends(get_db),
+):
+    inv = db.query(Invoice).filter_by(id=invoice_id, business_id=ctx.business.id).first()
     if not inv:
         raise HTTPException(404, "Invoice not found")
     return {
@@ -1684,7 +2595,12 @@ def invoice_detail(invoice_id: int, b: Business = Depends(current_business), db:
 
 
 @app.get("/api/invoices/{invoice_id}/pdf")
-def invoice_pdf(invoice_id: int, b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def invoice_pdf(
+    invoice_id: int,
+    ctx: TenantContext = Depends(RequirePermission("invoices.read")),
+    db: Session = Depends(get_db),
+):
+    b = ctx.business
     i = db.query(Invoice).filter_by(id=invoice_id, business_id=b.id).first()
     if not i:
         raise HTTPException(404, "Invoice not found")
@@ -1705,13 +2621,12 @@ def invoice_pdf(invoice_id: int, b: Business = Depends(current_business), db: Se
 @app.post("/api/payments/preview")
 def preview_payment(
     data: PaymentPreviewIn,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.read")),
     db: Session = Depends(get_db),
 ):
     return preview_payment_classification(
         db=db,
-        business_id=b.id,
+        business_id=ctx.business.id,
         customer_id=data.customer_id,
         amount=data.amount,
         payment_mode=data.payment_mode,
@@ -1723,10 +2638,11 @@ def preview_payment(
 @app.post("/api/payments", response_model=PaymentReceiptOut)
 def create_payment(
     data: PaymentIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.record")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    user = ctx.user
     pmt = record_payment(db=db, business=b, data=data, user=user)
     log_audit(db, b.id, user, "PAYMENT_RECORDED", "PAYMENT", pmt.id, f"Recorded ₹{pmt.amount} ({pmt.voucher_type}/{pmt.voucher_number})", commit=True)
     return pmt
@@ -1736,10 +2652,11 @@ def create_payment(
 def edit_payment(
     payment_id: int,
     data: PaymentUpdateIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.reverse")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    user = ctx.user
     pmt = update_payment(db=db, business=b, payment_id=payment_id, data=data, user=user)
     log_audit(db, b.id, user, "PAYMENT_UPDATED", "PAYMENT", pmt.id, f"Updated payment ₹{pmt.amount} ({pmt.voucher_type}/{pmt.voucher_number})", commit=True)
     return pmt
@@ -1748,10 +2665,10 @@ def edit_payment(
 @app.get("/api/payments")
 def list_payments(
     customer_id: int | None = None,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     q = db.query(PaymentReceipt).filter_by(business_id=b.id)
     if customer_id is not None:
         q = q.filter_by(customer_id=customer_id)
@@ -1784,10 +2701,10 @@ def list_payments(
 @app.get("/api/payments/{payment_id}")
 def get_payment_detail(
     payment_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     p = db.query(PaymentReceipt).filter_by(id=payment_id, business_id=b.id).first()
     if not p:
         raise HTTPException(404, "Payment receipt not found")
@@ -1826,10 +2743,11 @@ def get_payment_detail(
 def reverse_payment_endpoint(
     payment_id: int,
     data: PaymentReverseIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("payments.reverse")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
+    user = ctx.user
     pmt = reverse_payment(db=db, business=b, payment_id=payment_id, reason=data.reason, user=user)
     log_audit(db, b.id, user, "PAYMENT_REVERSED", "PAYMENT", pmt.id, f"Reversed payment {pmt.voucher_type}/{pmt.voucher_number}: {data.reason}", commit=True)
     return pmt
@@ -1842,13 +2760,12 @@ def outstanding_report(
     to_date: date | None = None,
     financial_year: str | None = None,
     include_inactive: bool = True,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("reports.read")),
     db: Session = Depends(get_db),
 ):
     return get_outstanding_balances_report(
         db=db,
-        business_id=b.id,
+        business_id=ctx.business.id,
         area=area,
         from_date=from_date,
         to_date=to_date,
@@ -1869,31 +2786,33 @@ def _get_or_create_settings(db: Session, b: Business) -> BusinessSettings:
     return s
 
 
-def _mask_acct(val: str | None, user: User) -> str | None:
+def _mask_acct(val: str | None, ctx: TenantContext) -> str | None:
     if not val:
         return None
-    if user.role in (UserRole.DEVELOPER, UserRole.ADMIN):
+    if ctx.is_support_mode or (ctx.membership and ctx.membership.role == MembershipRole.ADMIN):
         return val
     return f"{'*' * max(0, len(val) - 4)}{val[-4:]}" if len(val) > 4 else "****"
 
 
 @app.get("/api/settings/all")
 def get_all_settings(
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
+    user = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     tmpl = db.get(InvoiceTemplate, b.id)
-    user_count = db.query(User).filter(or_(User.business_id == b.id, User.id == b.owner_id)).count()
+    user_count = db.query(BusinessMembership).filter_by(business_id=b.id).count() or db.query(User).filter(or_(User.business_id == b.id, User.id == b.owner_id)).count()
     audit_count = db.query(AuditLog).filter_by(business_id=b.id).count()
+    role_out = ctx.membership.role.value if ctx.membership else ("DEVELOPER" if ctx.is_support_mode else user.role.value)
     return {
         "support_email": get_settings().support_email,
         "user": {
             "id": user.id,
             "full_name": user.full_name,
             "email": user.email,
-            "role": user.role.value,
+            "role": role_out,
             "auth_provider": user.auth_provider,
             "email_verified": user.email_verified,
         },
@@ -1919,7 +2838,7 @@ def get_all_settings(
             "email": b.email or "",
             "website": b.website or "",
             "bank_name": s.bank_name or "",
-            "account_number": _mask_acct(s.account_number, user) or "",
+            "account_number": _mask_acct(s.account_number, ctx) or "",
             "account_holder_name": s.account_holder_name or "",
             "ifsc_code": s.ifsc_code or "",
             "branch": s.branch or "",
@@ -1961,7 +2880,7 @@ def get_all_settings(
         },
         "payment": {
             "bank_name": s.bank_name or "",
-            "account_number": _mask_acct(s.account_number, user) or "",
+            "account_number": _mask_acct(s.account_number, ctx) or "",
             "account_holder_name": s.account_holder_name or "",
             "ifsc_code": s.ifsc_code or "",
             "branch": s.branch or "",
@@ -2033,11 +2952,12 @@ def get_all_settings(
 def update_settings_profile(
     data: SettingsProfileIn,
     request: Request,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     prev = {"name": b.name, "gstin": b.gstin, "state_code": b.state_code}
     for attr in ("name", "gstin", "registration_details", "business_type", "address", "city", "state", "state_code", "pincode", "phone", "email", "website"):
@@ -2064,10 +2984,11 @@ def update_settings_profile(
 @app.post("/api/settings/logo")
 async def upload_logo(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
     if (file.content_type or "").lower() not in allowed:
         raise HTTPException(422, "Upload a PNG, JPEG, or WebP logo image")
@@ -2084,10 +3005,11 @@ async def upload_logo(
 
 @app.delete("/api/settings/logo")
 def remove_logo(
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     b.logo_bytes = None
     b.logo_mime = None
     b.logo_path = None
@@ -2097,7 +3019,8 @@ def remove_logo(
 
 
 @app.get("/api/settings/logo")
-def get_logo(b: Business = Depends(current_business)):
+def get_logo(ctx: TenantContext = Depends(current_business_context)):
+    b = ctx.business
     if not b.logo_bytes:
         raise HTTPException(404, "No logo uploaded")
     return Response(b.logo_bytes, media_type=b.logo_mime or "image/png")
@@ -2106,10 +3029,11 @@ def get_logo(b: Business = Depends(current_business)):
 @app.post("/api/settings/signature")
 async def upload_signature(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
     if (file.content_type or "").lower() not in allowed:
         raise HTTPException(422, "Upload a PNG, JPEG, or WebP signature image")
@@ -2125,10 +3049,11 @@ async def upload_signature(
 
 @app.delete("/api/settings/signature")
 def remove_signature(
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     b.signature_bytes = None
     b.signature_mime = None
     log_audit(db, b.id, actor, "SIGNATURE_REMOVED", "BUSINESS", b.id, "Removed authorized signature")
@@ -2137,7 +3062,8 @@ def remove_signature(
 
 
 @app.get("/api/settings/signature")
-def get_signature(b: Business = Depends(current_business)):
+def get_signature(ctx: TenantContext = Depends(current_business_context)):
+    b = ctx.business
     if not b.signature_bytes:
         raise HTTPException(404, "No signature uploaded")
     return Response(b.signature_bytes, media_type=b.signature_mime or "image/png")
@@ -2146,10 +3072,11 @@ def get_signature(b: Business = Depends(current_business)):
 @app.put("/api/settings/invoice")
 def update_settings_invoice(
     data: SettingsInvoiceIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     for field, value in data.model_dump().items():
         if field in ("invoice_prefix", "voucher_prefix") and isinstance(value, str):
@@ -2161,7 +3088,11 @@ def update_settings_invoice(
 
 
 @app.get("/api/settings/invoice/sample-pdf")
-def preview_sample_invoice_pdf(b: Business = Depends(current_business), db: Session = Depends(get_db)):
+def preview_sample_invoice_pdf(
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
+    db: Session = Depends(get_db),
+):
+    b = ctx.business
     tmpl = db.get(InvoiceTemplate, b.id)
     pdf = render_sample_invoice(b, tmpl.storage_path if tmpl else None, tmpl.template_bytes if tmpl else None)
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="sample-invoice-preview.pdf"'})
@@ -2170,10 +3101,11 @@ def preview_sample_invoice_pdf(b: Business = Depends(current_business), db: Sess
 @app.put("/api/settings/tax")
 def update_settings_tax(
     data: SettingsTaxIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     for field, value in data.model_dump().items():
         setattr(s, field, value)
@@ -2185,10 +3117,11 @@ def update_settings_tax(
 @app.put("/api/settings/payment")
 def update_settings_payment(
     data: SettingsPaymentIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     for field, value in data.model_dump().items():
         if field == "account_number" and isinstance(value, str) and value.startswith("****"):
@@ -2202,10 +3135,11 @@ def update_settings_payment(
 @app.put("/api/settings/financial-year")
 def update_settings_fy(
     data: SettingsFinancialYearIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     prev = {"active_financial_year": s.active_financial_year, "locked_until_date": str(s.locked_until_date)}
     s.active_financial_year = data.active_financial_year.strip()
@@ -2230,10 +3164,11 @@ def update_settings_fy(
 @app.put("/api/settings/notifications")
 def update_settings_notifications(
     data: SettingsNotificationsIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     for field, value in data.model_dump().items():
         setattr(s, field, value)
@@ -2245,10 +3180,11 @@ def update_settings_notifications(
 @app.put("/api/settings/appearance")
 def update_settings_appearance(
     data: ThemePreferenceIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     s.theme_mode = data.theme_mode
     log_audit(db, b.id, actor, "SETTINGS_APPEARANCE_UPDATED", "BUSINESS_SETTINGS", b.id, f"Updated theme mode ({data.theme_mode})")
@@ -2258,10 +3194,11 @@ def update_settings_appearance(
 
 @app.get("/api/settings/security")
 def get_security_overview(
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
+    user = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     q = db.query(LoginEvent).filter(or_(LoginEvent.business_id == b.id, LoginEvent.user_id == user.id))
     events = q.order_by(LoginEvent.id.desc()).limit(30).all()
@@ -2287,10 +3224,11 @@ def get_security_overview(
 @app.put("/api/settings/security")
 def update_settings_security(
     data: SettingsSecurityIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     s = _get_or_create_settings(db, b)
     s.session_timeout_minutes = data.session_timeout_minutes
     s.two_factor_ready = data.two_factor_ready
@@ -2303,10 +3241,11 @@ def update_settings_security(
 @app.post("/api/settings/data/backup")
 def create_data_backup(
     data: BackupRequestIn,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     filename, content, encrypted, checksum = export_business_backup(db, b, passphrase=data.passphrase, label="Manual Backup", user_id=actor.id)
     log_audit(db, b.id, actor, "DATA_BACKUP_CREATED", "BACKUP", b.id, f"Created & downloaded {'encrypted ' if encrypted else ''}backup ({checksum[:12]})", commit=True)
     return Response(
@@ -2318,21 +3257,19 @@ def create_data_backup(
 
 @app.get("/api/settings/data/backups")
 def get_backups_list(
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
-    return list_business_backups(db, b.id)
+    return list_business_backups(db, ctx.business.id)
 
 
 @app.get("/api/settings/data/backups/{backup_id}/download")
 def download_saved_backup(
     backup_id: int,
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
-    rec = db.query(BusinessBackup).filter_by(id=backup_id, business_id=b.id).first()
+    rec = db.query(BusinessBackup).filter_by(id=backup_id, business_id=ctx.business.id).first()
     if not rec:
         raise HTTPException(404, "Backup snapshot not found")
     ext = "enc.json" if rec.encrypted else "json"
@@ -2342,10 +3279,11 @@ def download_saved_backup(
 
 @app.post("/api/settings/data/verify-integrity")
 def verify_data_integrity_endpoint(
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     res = verify_invoice_and_data_integrity(db, b.id)
     log_audit(db, b.id, actor, "DATA_INTEGRITY_VERIFIED", "BACKUP", b.id, f"Verified {res['issued_invoices']} issued invoices ({len(res['issues'])} issues)", commit=True)
     return res
@@ -2356,10 +3294,11 @@ async def restore_data_backup(
     file: UploadFile = File(...),
     confirm: bool = Form(False),
     passphrase: str = Form(""),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     if not confirm:
         raise HTTPException(422, "Confirmation flag is required before restoring backup data")
     content = await file.read()
@@ -2373,10 +3312,11 @@ async def restore_data_backup(
 @app.get("/api/settings/data/export/{kind}")
 def export_data_csv(
     kind: str,
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage", allow_support_read=True)),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     k = kind.lower().strip()
     if k == "invoices":
         csv_text = export_invoices_csv(db, b.id)
@@ -2386,17 +3326,19 @@ def export_data_csv(
         csv_text = export_payments_csv(db, b.id)
     else:
         raise HTTPException(422, "Export kind must be invoices, customers, or payments")
-    log_audit(db, b.id, actor, "DATA_EXPORTED", k.upper(), None, f"Exported {k} CSV", commit=True)
+    if not ctx.is_support_mode:
+        log_audit(db, b.id, actor, "DATA_EXPORTED", k.upper(), None, f"Exported {k} CSV", commit=True)
     return Response(csv_text, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{k}-export.csv"'})
 
 
 @app.post("/api/settings/data/import/customers")
 async def import_customers_endpoint(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     raw = await file.read()
     try:
         text_data = raw.decode("utf-8-sig")
@@ -2410,10 +3352,11 @@ async def import_customers_endpoint(
 @app.post("/api/settings/data/import/products")
 async def import_products_endpoint(
     file: UploadFile = File(...),
-    actor: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
 ):
+    actor = ctx.user
+    b = ctx.business
     raw = await file.read()
     try:
         text_data = raw.decode("utf-8-sig")
@@ -2430,10 +3373,10 @@ def list_audit_logs(
     action: str = "",
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=5, le=100),
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("audit_logs.read")),
     db: Session = Depends(get_db),
 ):
+    b = ctx.business
     aq = db.query(AuditLog).filter_by(business_id=b.id)
     if entity_type.strip():
         aq = aq.filter(AuditLog.entity_type == entity_type.strip().upper())
@@ -2467,11 +3410,14 @@ def list_audit_logs(
 @app.post("/api/settings/feedback")
 def submit_feedback(
     data: FeedbackIn,
-    user: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("dashboard.read")),
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    if ctx.is_support_mode:
+        raise HTTPException(403, "Read-only Support Mode cannot submit tenant feedback")
+    user = ctx.user
+    b = ctx.business
     entry = FeedbackEntry(
         app_business_id=b.id,
         app_user_id=user.id,
@@ -2498,10 +3444,10 @@ def submit_feedback(
 
 @app.get("/api/settings/feedback")
 def list_my_feedback(
-    _: User = Depends(require_roles(UserRole.DEVELOPER, UserRole.ADMIN)),
-    b: Business = Depends(current_business),
+    ctx: TenantContext = Depends(RequirePermission("dashboard.read")),
     platform_db: Session = Depends(get_platform_db),
 ):
+    b = ctx.business
     rows = (
         platform_db.query(FeedbackEntry)
         .filter_by(app_business_id=b.id)

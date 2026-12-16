@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     resend_api_key: str = ""
     resend_from: str = ""
+    email_from: str = ""
 
     def model_post_init(self, __context) -> None:
         raw = (

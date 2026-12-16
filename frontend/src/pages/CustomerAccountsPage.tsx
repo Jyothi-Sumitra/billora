@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Download, FileSpreadsheet, FileText, Printer, RefreshCw, PlusCircle, Scale, Receipt } from 'lucide-react';
 import { api, openAuthBlob } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { Customer, CustomerLedgerResponse, FinancialYearOption, PaymentReceipt } from '../types';
 
 export function CustomerAccountsPage({
@@ -12,6 +13,7 @@ export function CustomerAccountsPage({
   defaultTab?: 'ledger' | 'outstanding';
 }) {
   const navigate = useNavigate();
+  const { hasPermission } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [tab, setTab] = useState<'ledger' | 'outstanding'>(defaultTab);
@@ -406,15 +408,21 @@ export function CustomerAccountsPage({
           </button>
           {tab === 'ledger' && customerId && (
             <>
-              <button className="secondary" onClick={() => navigate(`/payments?customerId=${customerId}`)}>
-                <Receipt size={15} /> Record Payment
-              </button>
-              <button className="secondary" onClick={() => { setModalMsg(''); setShowObModal(true); }}>
-                <PlusCircle size={15} /> Set Opening Balance
-              </button>
-              <button className="secondary" onClick={() => { setModalMsg(''); setShowAdjModal(true); }}>
-                <Scale size={15} /> Post Adjustment
-              </button>
+              {hasPermission('payments.record') && (
+                <button className="secondary" onClick={() => navigate(`/payments?customerId=${customerId}`)}>
+                  <Receipt size={15} /> Record Payment
+                </button>
+              )}
+              {hasPermission('opening_balance.manage') && (
+                <button className="secondary" onClick={() => { setModalMsg(''); setShowObModal(true); }}>
+                  <PlusCircle size={15} /> Set Opening Balance
+                </button>
+              )}
+              {hasPermission('adjustments.manage') && (
+                <button className="secondary" onClick={() => { setModalMsg(''); setShowAdjModal(true); }}>
+                  <Scale size={15} /> Post Adjustment
+                </button>
+              )}
             </>
           )}
         </div>
@@ -548,7 +556,7 @@ export function CustomerAccountsPage({
                               >
                                 <Receipt size={14} /> Receipt
                               </button>
-                              {t.entry_type !== 'REVERSAL' && (
+                              {t.entry_type !== 'REVERSAL' && hasPermission('payments.reverse') && (
                                 <button
                                   className="link-btn"
                                   title="Edit credit/payment directly in ledger"

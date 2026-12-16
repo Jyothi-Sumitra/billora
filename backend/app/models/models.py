@@ -1,7 +1,7 @@
 import enum
 from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, Enum, ForeignKey, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Enum, ForeignKey, ForeignKeyConstraint, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 
@@ -67,6 +67,40 @@ class AdjustmentType(str, enum.Enum):
     MANUAL_ADJUSTMENT = "MANUAL_ADJUSTMENT"
 
 
+class BusinessStatus(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+    ARCHIVED = "ARCHIVED"
+
+
+class MembershipRole(str, enum.Enum):
+    ADMIN = "ADMIN"
+    ACCOUNTANT = "ACCOUNTANT"
+
+
+class MembershipStatus(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    DEACTIVATED = "DEACTIVATED"
+    REVOKED = "REVOKED"
+
+
+class InvitationStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    EXPIRED = "EXPIRED"
+    REVOKED = "REVOKED"
+    SEND_FAILED = "SEND_FAILED"
+
+
+class SubscriptionStatus(str, enum.Enum):
+    TRIALING = "TRIALING"
+    ACTIVE = "ACTIVE"
+    PAST_DUE = "PAST_DUE"
+    SUSPENDED = "SUSPENDED"
+    CANCELLED = "CANCELLED"
+    LEGACY_EXEMPT = "LEGACY_EXEMPT"
+
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -94,7 +128,8 @@ class User(Base):
 class Business(Base):
     __tablename__ = "businesses"
     id: Mapped[int] = mapped_column(primary_key=True)
-    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    slug: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(200))
     gstin: Mapped[str | None] = mapped_column(String(15))
     address: Mapped[str] = mapped_column(Text)
@@ -112,6 +147,9 @@ class Business(Base):
     logo_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
     signature_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     signature_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[BusinessStatus] = mapped_column(Enum(BusinessStatus), default=BusinessStatus.ACTIVE)
+    suspended_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -225,6 +263,7 @@ class Product(Base):
 class Customer(Base):
     __tablename__ = "customers"
     __table_args__ = (
+        UniqueConstraint("id", "business_id", name="uq_customers_id_biz"),
         Index("ix_customers_business_name", "business_id", "company_name"),
         Index("ix_customers_business_area", "business_id", "area"),
     )
@@ -247,6 +286,7 @@ class Customer(Base):
 class Invoice(Base):
     __tablename__ = "invoices"
     __table_args__ = (
+        UniqueConstraint("id", "business_id", name="uq_invoices_id_biz"),
         UniqueConstraint("business_id", "number", name="uq_invoice_business_number"),
         Index("ix_invoices_business_status", "business_id", "status"),
         Index("ix_invoices_business_fy_date", "business_id", "financial_year", "issue_date"),
@@ -280,12 +320,26 @@ class Invoice(Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
     cancellation_reason: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    items = relationship("InvoiceItem", back_populates="invoice", cascade="all, delete-orphan")
+    items = relationship(
+        "InvoiceItem",
+        back_populates="invoice",
+        cascade="all, delete-orphan",
+        primaryjoin="Invoice.id == InvoiceItem.invoice_id",
+        foreign_keys="[InvoiceItem.invoice_id]",
+    )
 
 
 class InvoiceItem(Base):
     __tablename__ = "invoice_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["invoice_id", "business_id"],
+            ["invoices.id", "invoices.business_id"],
+            name="fk_invoice_item_invoice_biz",
+        ),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
     invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id"), index=True)
     position: Mapped[int] = mapped_column(Integer)
     product_snapshot: Mapped[str] = mapped_column(Text)
@@ -299,7 +353,12 @@ class InvoiceItem(Base):
     cgst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     sgst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     igst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
-    invoice = relationship("Invoice", back_populates="items")
+    invoice = relationship(
+        "Invoice",
+        back_populates="items",
+        primaryjoin="Invoice.id == InvoiceItem.invoice_id",
+        foreign_keys="[InvoiceItem.invoice_id]",
+    )
 
 
 class InvoiceTemplate(Base):
@@ -333,6 +392,11 @@ class OpeningBalance(Base):
     __tablename__ = "opening_balances"
     __table_args__ = (
         UniqueConstraint("business_id", "customer_id", name="uq_opening_balance_biz_customer"),
+        ForeignKeyConstraint(
+            ["customer_id", "business_id"],
+            ["customers.id", "customers.business_id"],
+            name="fk_opening_bal_cust_biz",
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
@@ -349,8 +413,14 @@ class OpeningBalance(Base):
 class PaymentReceipt(Base):
     __tablename__ = "payment_receipts"
     __table_args__ = (
+        UniqueConstraint("id", "business_id", name="uq_payment_receipts_id_biz"),
         UniqueConstraint("business_id", "voucher_type", "voucher_number", name="uq_payment_biz_voucher"),
         UniqueConstraint("business_id", "idempotency_key", name="uq_payment_biz_idempotency"),
+        ForeignKeyConstraint(
+            ["customer_id", "business_id"],
+            ["customers.id", "customers.business_id"],
+            name="fk_payment_cust_biz",
+        ),
         Index("ix_payment_biz_cust_date", "business_id", "customer_id", "receipt_date"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -374,13 +444,29 @@ class PaymentReceipt(Base):
     reversal_reason: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    allocations = relationship("PaymentAllocation", back_populates="payment_receipt", cascade="all, delete-orphan")
+    allocations = relationship(
+        "PaymentAllocation",
+        back_populates="payment_receipt",
+        cascade="all, delete-orphan",
+        primaryjoin="PaymentReceipt.id == PaymentAllocation.payment_receipt_id",
+        foreign_keys="[PaymentAllocation.payment_receipt_id]",
+    )
 
 
 class PaymentAllocation(Base):
     __tablename__ = "payment_allocations"
     __table_args__ = (
         UniqueConstraint("payment_receipt_id", "invoice_id", name="uq_allocation_payment_invoice"),
+        ForeignKeyConstraint(
+            ["payment_receipt_id", "business_id"],
+            ["payment_receipts.id", "payment_receipts.business_id"],
+            name="fk_alloc_payment_biz",
+        ),
+        ForeignKeyConstraint(
+            ["invoice_id", "business_id"],
+            ["invoices.id", "invoices.business_id"],
+            name="fk_alloc_invoice_biz",
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
@@ -388,13 +474,27 @@ class PaymentAllocation(Base):
     invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id"), index=True)
     allocated_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    payment_receipt = relationship("PaymentReceipt", back_populates="allocations")
-    invoice = relationship("Invoice")
+    payment_receipt = relationship(
+        "PaymentReceipt",
+        back_populates="allocations",
+        primaryjoin="PaymentReceipt.id == PaymentAllocation.payment_receipt_id",
+        foreign_keys="[PaymentAllocation.payment_receipt_id]",
+    )
+    invoice = relationship(
+        "Invoice",
+        primaryjoin="Invoice.id == PaymentAllocation.invoice_id",
+        foreign_keys="[PaymentAllocation.invoice_id]",
+    )
 
 
 class FinancialAdjustment(Base):
     __tablename__ = "financial_adjustments"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["customer_id", "business_id"],
+            ["customers.id", "customers.business_id"],
+            name="fk_fin_adj_cust_biz",
+        ),
         Index("ix_fin_adj_biz_cust_date", "business_id", "customer_id", "adjustment_date"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -420,7 +520,22 @@ class CustomerTransaction(Base):
         Index("ix_cust_txn_ledger", "business_id", "customer_id", "transaction_date", "id"),
         Index("ix_cust_txn_biz_fy", "business_id", "financial_year"),
         UniqueConstraint("business_id", "voucher_type", "voucher_number", "entry_type", name="uq_cust_txn_biz_voucher_entry"),
-        UniqueConstraint("source_type", "source_id", "entry_type", name="uq_cust_txn_source_entry"),
+        UniqueConstraint("business_id", "source_type", "source_id", "entry_type", name="uq_cust_txn_biz_source_entry"),
+        ForeignKeyConstraint(
+            ["customer_id", "business_id"],
+            ["customers.id", "customers.business_id"],
+            name="fk_cust_txn_cust_biz",
+        ),
+        ForeignKeyConstraint(
+            ["invoice_id", "business_id"],
+            ["invoices.id", "invoices.business_id"],
+            name="fk_cust_txn_invoice_biz",
+        ),
+        ForeignKeyConstraint(
+            ["payment_receipt_id", "business_id"],
+            ["payment_receipts.id", "payment_receipts.business_id"],
+            name="fk_cust_txn_payment_biz",
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
@@ -492,4 +607,174 @@ class BusinessBackup(Base):
     record_counts: Mapped[str] = mapped_column(Text)
     snapshot_bytes: Mapped[bytes] = mapped_column(LargeBinary)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class PlatformAdmin(Base):
+    """Controlled administrative registry granting platform-level Developer access."""
+
+    __tablename__ = "platform_admins"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    mfa_enforced: Mapped[bool] = mapped_column(Boolean, default=False)
+    provisioned_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class Permission(Base):
+    """Static catalog of business permission keys (V1 fixed sets, V2 customizable)."""
+
+    __tablename__ = "permissions"
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    category: Mapped[str] = mapped_column(String(50))
+    description: Mapped[str] = mapped_column(String(255))
+
+
+class RolePermission(Base):
+    """Mapping from business membership role to permission keys."""
+
+    __tablename__ = "role_permissions"
+    role: Mapped[MembershipRole] = mapped_column(Enum(MembershipRole), primary_key=True)
+    permission_key: Mapped[str] = mapped_column(ForeignKey("permissions.key"), primary_key=True)
+
+
+class BusinessMembership(Base):
+    """Per-business role & session-version assignment enabling multi-business users."""
+
+    __tablename__ = "business_memberships"
+    __table_args__ = (
+        UniqueConstraint("business_id", "user_id", name="uq_membership_biz_user"),
+        Index("ix_membership_user_status", "user_id", "status"),
+        Index("ix_membership_biz_role_status", "business_id", "role", "status"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[MembershipRole] = mapped_column(Enum(MembershipRole), default=MembershipRole.ACCOUNTANT)
+    status: Mapped[MembershipStatus] = mapped_column(Enum(MembershipStatus), default=MembershipStatus.ACTIVE)
+    membership_token_version: Mapped[int] = mapped_column(Integer, default=1)
+    permission_profile: Mapped[str] = mapped_column(String(40), default="FIXED_V1")
+    custom_permissions_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    invited_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    joined_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    deactivated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class BusinessInvitation(Base):
+    """Single-use SHA-256 hashed invitation tokens strictly for Accountant onboarding."""
+
+    __tablename__ = "business_invitations"
+    __table_args__ = (
+        CheckConstraint("role = 'ACCOUNTANT'", name="ck_invitation_accountant_only"),
+        Index(
+            "uq_invite_biz_email_pending",
+            "business_id",
+            func.lower(text("email")),
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+            sqlite_where=text("status = 'PENDING'"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    role: Mapped[MembershipRole] = mapped_column(Enum(MembershipRole), default=MembershipRole.ACCOUNTANT)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    status: Mapped[InvitationStatus] = mapped_column(Enum(InvitationStatus), default=InvitationStatus.PENDING, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    invited_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    accepted_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resent_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class UserSession(Base):
+    """Per-context session registry allowing independent revocation per business or global user."""
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        Index("ix_user_sessions_user_biz", "user_id", "business_id"),
+    )
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    business_id: Mapped[int | None] = mapped_column(ForeignKey("businesses.id"), nullable=True, index=True)
+    context_type: Mapped[str] = mapped_column(String(20), default="BUSINESS")
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class SupportAccessSession(Base):
+    """Explicit, time-boxed read-only Developer support access grant for a specific business."""
+
+    __tablename__ = "support_access_sessions"
+    __table_args__ = (
+        Index("ix_support_access_dev_biz", "developer_user_id", "business_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    developer_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    reason: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class SubscriptionPlan(Base):
+    """SaaS subscription plan catalog (no payment gateway required in V1)."""
+
+    __tablename__ = "subscription_plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    price_inr_monthly: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    price_inr_yearly: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    max_users: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_invoices_per_month: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    features_json: Mapped[str] = mapped_column(Text, default="{}")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class BusinessSubscription(Base):
+    """Active/trial/exempt subscription assignment per business."""
+
+    __tablename__ = "business_subscriptions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), unique=True, index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"), index=True)
+    status: Mapped[SubscriptionStatus] = mapped_column(Enum(SubscriptionStatus), default=SubscriptionStatus.LEGACY_EXEMPT)
+    trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class SubscriptionHistory(Base):
+    """Append-only subscription lifecycle audit history."""
+
+    __tablename__ = "subscription_history"
+    __table_args__ = (
+        Index("ix_sub_hist_biz_created", "business_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"))
+    event_type: Mapped[str] = mapped_column(String(40))
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

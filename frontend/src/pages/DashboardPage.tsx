@@ -21,6 +21,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api, openAuthBlob } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { AnalyticsPoint, RevenueChart } from '../components/RevenueChart';
 import { FinancialYearOption } from '../types';
 
@@ -95,6 +96,7 @@ const fmtCurrency = (v: string | number) =>
 
 export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.ReactNode }> }) {
   const nav = useNavigate();
+  const { hasPermission, signOut, user } = useAuth();
   const alertsRef = useRef<HTMLDivElement>(null);
 
   const [business, setBusiness] = useState<any>(null);
@@ -209,24 +211,28 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
             {showProfileMenu && (
               <div className="profile-menu">
                 <div className="profile-menu-head">
-                  <strong>{business?.user?.full_name || 'Business Owner'}</strong>
-                  <small>{business?.user?.email || ''}</small>
-                  {business?.user?.role && <small>Role: {business.user.role}</small>}
+                  <strong>{user?.full_name || business?.user?.full_name || 'Business Owner'}</strong>
+                  <small>{user?.email || business?.user?.email || ''}</small>
+                  {(user?.role || business?.user?.role) && <small>Role: {user?.role || business?.user?.role}</small>}
                 </div>
-                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings/security'); }}>
-                  <ShieldCheck size={14} /> Security &amp; Reset Link
-                </button>
-                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings'); }}>
-                  <Settings size={14} /> Settings &amp; Configuration
-                </button>
-                <button type="button" onClick={() => { setShowProfileMenu(false); nav('/template'); }}>
-                  <FileText size={14} /> Invoice Template
-                </button>
+                {hasPermission('settings.manage') && (
+                  <>
+                    <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings/security'); }}>
+                      <ShieldCheck size={14} /> Security &amp; Reset Link
+                    </button>
+                    <button type="button" onClick={() => { setShowProfileMenu(false); nav('/settings'); }}>
+                      <Settings size={14} /> Settings &amp; Configuration
+                    </button>
+                    <button type="button" onClick={() => { setShowProfileMenu(false); nav('/template'); }}>
+                      <FileText size={14} /> Invoice Template
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   style={{ color: '#b42318' }}
                   onClick={() => {
-                    localStorage.clear();
+                    signOut();
                     nav('/login');
                   }}
                 >
@@ -240,27 +246,41 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
 
       {/* 8. QUICK ACTIONS */}
       <div className="quick-actions-bar">
-        <button className="primary quick-cta" onClick={() => nav('/invoices/new')}>
-          <Plus size={17} /> Create Invoice
-        </button>
-        <button className="secondary" onClick={() => nav('/payments')}>
-          <Receipt size={15} /> Record Payment
-        </button>
-        <button className="secondary" onClick={() => nav('/customers')}>
-          <UserPlus size={15} /> Add Customer
-        </button>
-        <button className="secondary" onClick={() => nav('/products')}>
-          <Package size={15} /> Add Product
-        </button>
-        <button className="secondary" onClick={() => nav('/party-ledger')}>
-          <BookOpen size={15} /> Party Ledger
-        </button>
-        <button className="secondary" onClick={() => nav('/invoices')}>
-          <History size={15} /> Invoice History
-        </button>
-        <button className="secondary" onClick={() => nav('/reports')}>
-          <BarChart3 size={15} /> Financial Reports
-        </button>
+        {hasPermission('invoices.create') && (
+          <button className="primary quick-cta" onClick={() => nav('/invoices/new')}>
+            <Plus size={17} /> Create Invoice
+          </button>
+        )}
+        {hasPermission('payments.record') && (
+          <button className="secondary" onClick={() => nav('/payments')}>
+            <Receipt size={15} /> Record Payment
+          </button>
+        )}
+        {hasPermission('customers.create') && (
+          <button className="secondary" onClick={() => nav('/customers')}>
+            <UserPlus size={15} /> Add Customer
+          </button>
+        )}
+        {hasPermission('products.manage') && (
+          <button className="secondary" onClick={() => nav('/products')}>
+            <Package size={15} /> Add Product
+          </button>
+        )}
+        {hasPermission('ledger.read') && (
+          <button className="secondary" onClick={() => nav('/party-ledger')}>
+            <BookOpen size={15} /> Party Ledger
+          </button>
+        )}
+        {hasPermission('invoices.read') && (
+          <button className="secondary" onClick={() => nav('/invoices')}>
+            <History size={15} /> Invoice History
+          </button>
+        )}
+        {hasPermission('reports.read') && (
+          <button className="secondary" onClick={() => nav('/reports')}>
+            <BarChart3 size={15} /> Financial Reports
+          </button>
+        )}
       </div>
 
       {/* 2. FINANCIAL OVERVIEW + DATE FILTERS */}

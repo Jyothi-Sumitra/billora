@@ -842,7 +842,10 @@ def test_categorized_invoice_history_filters(test_ctx):
 
 
 def test_user_management_auth_and_rbac(test_ctx):
-    client, _ = test_ctx
+    client, TestingSessionLocal = test_ctx
+    from app.models import PlatformAdmin, User
+    from sqlalchemy import func
+
     h_admin = _setup_business(client, "owner1@jk.com", "RBAC Biz 1")
     h_other_admin = _setup_business(client, "owner2@jk.com", "RBAC Biz 2")
     assert client.get("/api/auth/me", headers=h_admin).json()["role"] == "ADMIN"
@@ -879,7 +882,7 @@ def test_user_management_auth_and_rbac(test_ctx):
     users_list = client.get("/api/users", headers=h_admin).json()
     assert {u["email"] for u in users_list} == {"owner1@jk.com", "manager1@jk.com"}
 
-    # Login as ACCOUNTANT -> allowed ONLY to create & check invoices, blocked (403) everywhere else
+    # Login as ACCOUNTANT -> Fixed V1 permissions: operational accounting allowed, Admin-only settings/writes blocked (403)
     tok_mgr = client.post(
         "/api/auth/login",
         data={"username": "manager1@jk.com", "password": "ManagerPass123"},
@@ -887,46 +890,73 @@ def test_user_management_auth_and_rbac(test_ctx):
     h_mgr = {"Authorization": f"Bearer {tok_mgr}"}
     assert client.get("/api/auth/me", headers=h_mgr).json()["role"] == "ACCOUNTANT"
 
-    # Admin prepares a customer and product so Manager can create an invoice
-    cust_id = _create_customer(client, h_admin, "Mgr Party")["id"]
+    # Admin prepares a product; Accountant creates a customer, views dashboard/ledger/reports, creates+issues invoice, records payment
     prod_id = _create_product(client, h_admin, "Mgr Item")["id"]
+    c_mgr = client.post(
+        "/api/customers",
+        headers=h_mgr,
+        json={"company_name": "Mgr Party", "billing_address": "MG Road", "state": "Andhra Pradesh", "state_code": "37"},
+    )
+    assert c_mgr.status_code == 200, c_mgr.text
+    cust_id = c_mgr.json()["id"]
+    assert client.get("/api/dashboard", headers=h_mgr).status_code == 200
     assert client.get("/api/invoices", headers=h_mgr).status_code == 200
     assert client.get("/api/customers", headers=h_mgr).status_code == 200
     assert client.get("/api/products", headers=h_mgr).status_code == 200
+    assert client.get(f"/api/customers/{cust_id}/ledger", headers=h_mgr).status_code == 200
+    assert client.get("/api/reports/outstanding", headers=h_mgr).status_code == 200
     inv_create = client.post(
         "/api/invoices",
         headers=h_mgr,
         json={
             "customer_id": cust_id,
-            "invoice_date": "2026-06-15",
-            "issue": True,
+            "issue_date": "2026-06-15",
             "items": [{"product_id": prod_id, "quantity": 1, "rate": 500, "gst_rate": 18}],
         },
     )
     assert inv_create.status_code == 200, inv_create.text
+    inv_id = inv_create.json()["id"]
+    assert client.post(f"/api/invoices/{inv_id}/issue", headers=h_mgr).status_code == 200
 
-    # Manager blocked from Dashboard, Party Ledger, Customer/Product writes, Payments, Users, and Settings
-    assert client.get("/api/dashboard", headers=h_mgr).status_code == 403
-    assert client.get(f"/api/customers/{cust_id}/ledger", headers=h_mgr).status_code == 403
-    assert client.post(
-        "/api/customers",
+    pmt_create = client.post(
+        "/api/payments",
         headers=h_mgr,
-        json={"company_name": "Blocked Cust", "billing_address": "Road", "state": "AP", "state_code": "37"},
-    ).status_code == 403
+        json={
+            "customer_id": cust_id,
+            "receipt_date": "2026-06-16",
+            "amount": "200.00",
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "SBI",
+        },
+    )
+    assert pmt_create.status_code == 200, pmt_create.text
+    pmt_id = pmt_create.json()["id"]
+
+    # Accountant strictly blocked (403) from Admin-only controls: cancel invoice, reverse/edit payment, edit products,
+    # opening balances, manual adjustments, delete customer, team management, settings, audit logs
+    assert client.post(f"/api/invoices/{inv_id}/cancel", headers=h_mgr, json={"reason": "No"}).status_code == 403
+    assert client.post(f"/api/payments/{pmt_id}/reverse", headers=h_mgr, json={"reason": "No"}).status_code == 403
     assert client.post(
         "/api/products",
         headers=h_mgr,
         json={"name": "Blocked Prod", "unit": "Nos", "default_rate": 100, "gst_rate": 18},
     ).status_code == 403
+    assert client.delete(f"/api/customers/{cust_id}", headers=h_mgr).status_code == 403
+    assert client.post(
+        f"/api/customers/{cust_id}/opening-balance",
+        headers=h_mgr,
+        json={"amount": "100", "balance_type": "DR", "effective_date": "2026-04-01", "narration": "OB"},
+    ).status_code == 403
     assert client.get("/api/users", headers=h_mgr).status_code == 403
     assert client.get("/api/settings/all", headers=h_mgr).status_code == 403
+    assert client.get("/api/settings/audit-logs", headers=h_mgr).status_code == 403
     assert client.post(
         "/api/voucher-series",
         headers=h_mgr,
         json={"series_kind": "INVOICE", "prefix": "X", "financial_year": "26-27", "starting_number": 1, "padding": 0, "active": True},
     ).status_code == 403
 
-    # Developer account gets DEVELOPER role and can inspect all businesses via /api/developer/accounts and X-Business-Id
+    # Developer is NOT auto-promoted via public signup; requires controlled PlatformAdmin grant
     dev_email = "jyothisumitravaddi@gmail.com"
     assert client.post(
         "/api/auth/register/request-otp",
@@ -934,14 +964,28 @@ def test_user_management_auth_and_rbac(test_ctx):
     ).status_code == 200
     dev_mail = [m for m in client._sent_emails if m["to"] == dev_email][-1]  # type: ignore[attr-defined]
     dev_otp = re.search(r"\b(\d{6})\b", dev_mail["text"]).group(1)
-    dev_tok = client.post("/api/auth/register/verify-otp", json={"email": dev_email, "otp": dev_otp}).json()["access_token"]
+    signup_res = client.post("/api/auth/register/verify-otp", json={"email": dev_email, "otp": dev_otp}).json()
+    assert signup_res["role"] == "ADMIN"
+    assert signup_res["is_developer"] is False
+    assert client.get("/api/developer/accounts", headers={"Authorization": f"Bearer {signup_res['access_token']}"}).status_code == 403
+
+    # Provision PlatformAdmin administratively -> login gets DEVELOPER context
+    with TestingSessionLocal() as sdb:
+        du = sdb.query(User).filter(func.lower(User.email) == dev_email).one()
+        sdb.add(PlatformAdmin(user_id=du.id, is_active=True, notes="Test grant"))
+        sdb.commit()
+    dev_tok = client.post(
+        "/api/auth/login",
+        data={"username": dev_email, "password": "DevPassword123!"},
+    ).json()["access_token"]
     h_dev = {"Authorization": f"Bearer {dev_tok}"}
     assert client.get("/api/auth/me", headers=h_dev).json()["role"] == "DEVELOPER"
     dev_accounts = client.get("/api/developer/accounts", headers=h_dev)
     assert dev_accounts.status_code == 200
     biz_ids = [b["id"] for b in dev_accounts.json()["businesses"]]
     assert len(biz_ids) >= 2
-    assert client.get("/api/invoices", headers={**h_dev, "X-Business-Id": str(biz_ids[0])}).status_code == 200
+    # Developer cannot read tenant data without explicit SupportAccessSession
+    assert client.get("/api/invoices", headers={**h_dev, "X-Business-Id": str(biz_ids[0])}).status_code == 403
     # Regular Admin cannot inspect another business via X-Business-Id or /api/developer/accounts
     assert client.get("/api/developer/accounts", headers=h_admin).status_code == 403
     assert client.get("/api/invoices", headers={**h_other_admin, "X-Business-Id": str(biz_ids[-1])}).status_code == 403

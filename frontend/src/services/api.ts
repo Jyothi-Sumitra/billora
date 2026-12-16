@@ -12,6 +12,21 @@ export const authHeaders = (): Record<string, string> => {
 export function clearDevBusinessContext() {
   localStorage.removeItem('dev_business_id');
   localStorage.removeItem('dev_business_name');
+  localStorage.removeItem('dev_support_session_id');
+}
+
+export function clearAuthStorage() {
+  localStorage.removeItem('token');
+  localStorage.removeItem('user_role');
+  clearDevBusinessContext();
+}
+
+function handleUnauthorizedIfProtected() {
+  const publicPaths = ['/login', '/register', '/reset-password', '/accept-invitation'];
+  const p = window.location.pathname;
+  if (publicPaths.some((prefix) => p.startsWith(prefix))) return;
+  clearAuthStorage();
+  window.location.assign('/login?reason=expired');
 }
 
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
@@ -24,9 +39,9 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
     },
   });
   if (res.status === 401) {
-    localStorage.removeItem('token');
-    window.location.assign('/login');
-    throw new Error('Your session expired. Please sign in again.');
+    handleUnauthorizedIfProtected();
+    const err = await res.json().catch(() => ({ detail: 'Your session expired. Please sign in again.' }));
+    throw new Error(typeof err.detail === 'string' ? err.detail : 'Your session expired. Please sign in again.');
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Request failed' }));
@@ -38,8 +53,7 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
 export async function openAuthBlob(path: string, filename?: string): Promise<void> {
   const res = await fetch(API + path, { headers: authHeaders() });
   if (res.status === 401) {
-    localStorage.removeItem('token');
-    window.location.assign('/login');
+    handleUnauthorizedIfProtected();
     return;
   }
   if (!res.ok) {
@@ -67,8 +81,7 @@ export async function downloadPostBlob(path: string, body: unknown, fallbackFile
     body: JSON.stringify(body),
   });
   if (res.status === 401) {
-    localStorage.removeItem('token');
-    window.location.assign('/login');
+    handleUnauthorizedIfProtected();
     return;
   }
   if (!res.ok) {

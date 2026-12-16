@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Calendar, CheckCircle2, Clock, FileText, Search, X } from 'lucide-react';
 import { api, openAuthBlob } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { Customer, FinancialYearOption } from '../types';
 
 interface InvoiceHistoryRow {
@@ -25,6 +26,7 @@ const fmt = (v: string | number) =>
 
 export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ children: React.ReactNode }> }) {
   const nav = useNavigate();
+  const { hasPermission } = useAuth();
   const [items, setItems] = useState<InvoiceHistoryRow[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [years, setYears] = useState<FinancialYearOption[]>([]);
@@ -272,12 +274,12 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
                         <button className="secondary" onClick={() => openAuthBlob(`/api/invoices/${x.id}/pdf`)}>
                           Preview PDF
                         </button>
-                        {(x.payment_category === 'UNPAID' || x.payment_category === 'PARTIAL') && x.customer_id && (
+                        {(x.payment_category === 'UNPAID' || x.payment_category === 'PARTIAL') && x.customer_id && hasPermission('payments.record') && (
                           <button className="secondary" onClick={() => nav(`/payments?customer_id=${x.customer_id}`)}>
                             Record Payment
                           </button>
                         )}
-                        {x.status === 'issued' && Number(x.paid_amount) === 0 && (
+                        {x.status === 'issued' && Number(x.paid_amount) === 0 && hasPermission('invoices.cancel') && (
                           <button className="plain" onClick={() => cancelInv(x)}>Cancel</button>
                         )}
                       </div>

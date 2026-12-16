@@ -2,7 +2,7 @@ from datetime import date, datetime
 import json
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
-from app.models import AuditLog, Business, BusinessSettings, LoginEvent, User
+from app.models import AuditLog, Business, BusinessSettings, LoginEvent, PlatformAuditLog, User
 from app.services.financial_year import date_to_fy_short
 
 SENSITIVE_KEYS = {"password", "password_hash", "new_password", "current_password", "secret", "secret_key", "token", "access_token"}
@@ -89,6 +89,40 @@ def log_audit(
     db.add(entry)
     if commit:
         db.commit()
+    return entry
+
+
+def log_platform_audit(
+    platform_db: Session,
+    actor_user_id: int | None,
+    actor_role: str | None,
+    action: str,
+    entity_type: str,
+    entity_id: int | str | None = None,
+    target_business_id: int | None = None,
+    details: str = "",
+    before_values: dict | None = None,
+    after_values: dict | None = None,
+    ip_address: str | None = None,
+    correlation_id: str | None = None,
+    commit: bool = False,
+) -> PlatformAuditLog:
+    entry = PlatformAuditLog(
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        target_business_id=target_business_id,
+        action=action,
+        entity_type=entity_type,
+        entity_id=str(entity_id) if entity_id is not None else None,
+        correlation_id=correlation_id,
+        details=details or f"{action} on {entity_type}",
+        before_json=_sanitize_dict(before_values),
+        after_json=_sanitize_dict(after_values),
+        ip_address=ip_address,
+    )
+    platform_db.add(entry)
+    if commit:
+        platform_db.commit()
     return entry
 
 

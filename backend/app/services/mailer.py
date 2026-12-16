@@ -18,7 +18,7 @@ def is_email_configured() -> bool:
     if _TEST_MAIL_HOOK is not None:
         return True
     s = get_settings()
-    return bool((s.resend_api_key and (s.resend_from or s.smtp_from or s.support_email)) or (s.smtp_host and s.smtp_user and s.smtp_password))
+    return bool((s.resend_api_key and (s.resend_from or s.email_from or s.smtp_from or s.support_email)) or (s.smtp_host and s.smtp_user and s.smtp_password))
 
 
 def send_email(to_email: str, subject: str, html_body: str, text_body: str) -> None:
@@ -28,7 +28,7 @@ def send_email(to_email: str, subject: str, html_body: str, text_body: str) -> N
 
     s = get_settings()
     if s.resend_api_key:
-        sender = s.resend_from or s.smtp_from or s.support_email
+        sender = s.resend_from or s.email_from or s.smtp_from or s.support_email
         try:
             resp = httpx.post(
                 "https://api.resend.com/emails",
@@ -119,6 +119,55 @@ def send_failed_attempts_warning_email(to_email: str, attempts: int, client_ip: 
     return send_email_best_effort(to_email, subject, html, text)
 
 
+def send_accountant_invitation_email(
+    to_email: str,
+    business_name: str,
+    inviter_name: str,
+    invite_url: str,
+    expires_hours: int = 24,
+) -> None:
+    subject = f"You're invited to join {business_name} as Accountant on Jobills"
+    text = (
+        f"Hello,\n\n"
+        f"{inviter_name} has invited you ({to_email}) to join {business_name} as an Accountant on Jobills.\n\n"
+        f"Open this link within {expires_hours} hours to accept your invitation:\n{invite_url}\n\n"
+        f"If you did not expect this invitation, you can safely ignore this email."
+    )
+    html = (
+        f"<p>Hello,</p>"
+        f"<p><strong>{inviter_name}</strong> has invited you (<code>{to_email}</code>) to join "
+        f"<strong>{business_name}</strong> as an <strong>Accountant</strong> on Jobills.</p>"
+        f"<p><a href='{invite_url}' style='display:inline-block;padding:10px 18px;background:#175ea8;color:#fff;text-decoration:none;border-radius:6px'>Accept Accountant Invitation</a></p>"
+        f"<p>This invitation link is single-use and expires in <strong>{expires_hours} hours</strong>.</p>"
+    )
+    send_email(to_email, subject, html, text)
+
+
+def log_email_delivery(
+    platform_db,
+    event_type: str,
+    recipient_email: str,
+    status: str,
+    business_id: int | None = None,
+    error_summary: str | None = None,
+) -> None:
+    from app.models import EmailDeliveryLog
+
+    s = get_settings()
+    provider = "test" if _TEST_MAIL_HOOK is not None else ("resend" if s.resend_api_key else "smtp")
+    platform_db.add(
+        EmailDeliveryLog(
+            business_id=business_id,
+            event_type=event_type,
+            recipient_email=recipient_email.strip().lower(),
+            provider=provider,
+            status=status,
+            error_summary=(error_summary or "")[:500] or None,
+        )
+    )
+    platform_db.commit()
+
+
 def send_account_locked_email(to_email: str, attempts: int, client_ip: str) -> bool:
     subject = "Security Alert: Account sign-in blocked for 1 hour"
     text = (
@@ -131,3 +180,52 @@ def send_account_locked_email(to_email: str, attempts: int, client_ip: str) -> b
         "<p>Sign-in is blocked for the next <strong>1 hour</strong> to protect your business data.</p>"
     )
     return send_email_best_effort(to_email, subject, html, text)
+
+
+def send_accountant_invitation_email(
+    to_email: str,
+    business_name: str,
+    inviter_name: str,
+    invite_url: str,
+    expires_hours: int = 24,
+) -> None:
+    subject = f"You're invited to join {business_name} as Accountant on Jobills"
+    text = (
+        f"Hello,\n\n"
+        f"{inviter_name} has invited you ({to_email}) to join {business_name} as an Accountant on Jobills.\n\n"
+        f"Open this link within {expires_hours} hours to accept your invitation:\n{invite_url}\n\n"
+        f"If you did not expect this invitation, you can safely ignore this email."
+    )
+    html = (
+        f"<p>Hello,</p>"
+        f"<p><strong>{inviter_name}</strong> has invited you (<code>{to_email}</code>) to join "
+        f"<strong>{business_name}</strong> as an <strong>Accountant</strong> on Jobills.</p>"
+        f"<p><a href='{invite_url}' style='display:inline-block;padding:10px 18px;background:#175ea8;color:#fff;text-decoration:none;border-radius:6px'>Accept Accountant Invitation</a></p>"
+        f"<p>This invitation link is single-use and expires in <strong>{expires_hours} hours</strong>.</p>"
+    )
+    send_email(to_email, subject, html, text)
+
+
+def log_email_delivery(
+    platform_db,
+    event_type: str,
+    recipient_email: str,
+    status: str,
+    business_id: int | None = None,
+    error_summary: str | None = None,
+) -> None:
+    from app.models import EmailDeliveryLog
+
+    s = get_settings()
+    provider = "test" if _TEST_MAIL_HOOK is not None else ("resend" if s.resend_api_key else "smtp")
+    platform_db.add(
+        EmailDeliveryLog(
+            business_id=business_id,
+            event_type=event_type,
+            recipient_email=recipient_email.strip().lower(),
+            provider=provider,
+            status=status,
+            error_summary=(error_summary or "")[:500] or None,
+        )
+    )
+    platform_db.commit()

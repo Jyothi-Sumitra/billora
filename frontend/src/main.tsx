@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, LayoutDashboard, LogOut, Plus, Receipt, Settings, Users, Package, History as HistoryIcon, Shield } from 'lucide-react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { Plus } from 'lucide-react';
 import './styles.css';
-import { API, api, authHeaders, clearDevBusinessContext, openAuthBlob } from './services/api';
+import { API, api, authHeaders, openAuthBlob } from './services/api';
 import { Customer, Product } from './types';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { ProtectedRoute, RoleShell } from './layouts/RoleLayouts';
 import { DashboardPage } from './pages/DashboardPage';
 import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
 import { InvoiceHistoryPage } from './pages/InvoiceHistoryPage';
 import { PaymentsPage } from './pages/PaymentsPage';
 import { LoginPage, OnboardingPage, RegisterPage, ResetPasswordPage } from './pages/AuthPages';
+import { AcceptInvitationPage } from './pages/AcceptInvitationPage';
+import { DeveloperConsolePage } from './pages/DeveloperConsolePage';
 import { SettingsPage } from './pages/settings/SettingsPage';
-import { applyAppearancePreferences } from './pages/settings/theme';
 import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
@@ -27,103 +30,7 @@ document.addEventListener(
 );
 
 function Shell({ children }: { children: React.ReactNode }) {
-  const nav = useNavigate();
-  const loc = useLocation();
-  const [role, setRole] = useState<string>(() => localStorage.getItem('user_role') || 'ADMIN');
-  const devBizId = localStorage.getItem('dev_business_id');
-  const devBizName = localStorage.getItem('dev_business_name');
-
-  useEffect(() => {
-    if (!localStorage.getItem('token')) return;
-    api<{ role?: string; theme_mode?: string }>('/api/auth/me')
-      .then((me) => {
-        if (me?.role) {
-          setRole(me.role);
-          localStorage.setItem('user_role', me.role);
-        }
-        if (me?.theme_mode) {
-          applyAppearancePreferences({ theme_mode: me.theme_mode });
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const isAccountant = role === 'ACCOUNTANT';
-  useEffect(() => {
-    if (!isAccountant) return;
-    const allowed = loc.pathname === '/invoices' || loc.pathname.startsWith('/invoices/new');
-    if (!allowed) {
-      nav('/invoices/new', { replace: true });
-    }
-  }, [isAccountant, loc.pathname, nav]);
-
-  const cls = (path: string) => (loc.pathname.startsWith(path) ? 'active-nav' : '');
-  return (
-    <div className="app">
-      <aside className="no-print">
-        <div className="brand">
-          <img src="/favicon.png" alt="Jobills" style={{ width: 26, height: 26, borderRadius: 6 }} /> Jobills
-        </div>
-        {isAccountant ? (
-          <>
-            <Link className={cls('/invoices/new')} to="/invoices/new"><Plus size={16} /> Create Invoice</Link>
-            <Link className={loc.pathname === '/invoices' ? 'active-nav' : ''} to="/invoices"><HistoryIcon size={16} /> Invoice history</Link>
-            <button onClick={() => { localStorage.clear(); nav('/login'); }}>
-              <LogOut size={16} /> Sign out
-            </button>
-          </>
-        ) : (
-          <>
-            <Link className={cls('/dashboard')} to="/dashboard"><LayoutDashboard size={16} /> Dashboard</Link>
-            <Link className={cls('/invoices/new')} to="/invoices/new"><Plus size={16} /> Create Invoice</Link>
-            <Link className={loc.pathname === '/invoices' ? 'active-nav' : ''} to="/invoices"><HistoryIcon size={16} /> Invoice history</Link>
-            <Link className={loc.pathname.startsWith('/party-ledger') || loc.pathname.startsWith('/accounts') ? 'active-nav' : ''} to="/party-ledger"><BookOpen size={16} /> Party ledger</Link>
-            <Link className={cls('/customers')} to="/customers"><Users size={16} /> Add customers</Link>
-            <Link className={cls('/products')} to="/products"><Package size={16} /> Add products</Link>
-            <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments &amp; vouchers</Link>
-            <Link className={cls('/settings')} to="/settings" style={{ marginTop: 'auto' }}><Settings size={16} /> Settings</Link>
-          </>
-        )}
-      </aside>
-      <main>
-        {role === 'DEVELOPER' && devBizId && (
-          <div
-            className="no-print"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              padding: '8px 14px',
-              marginBottom: 14,
-              borderRadius: 10,
-              background: '#eff6ff',
-              border: '1px solid #bfdbfe',
-              color: '#1e3a8a',
-              fontSize: 13,
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Shield size={15} /> Developer Mode: Viewing account <strong>{devBizName || `#${devBizId}`}</strong>
-            </span>
-            <button
-              type="button"
-              className="secondary"
-              style={{ width: 'auto', margin: 0, padding: '4px 10px', fontSize: 12 }}
-              onClick={() => {
-                clearDevBusinessContext();
-                nav('/settings/developer');
-                window.location.reload();
-              }}
-            >
-              All Developer Accounts
-            </button>
-          </div>
-        )}
-        {children}
-      </main>
-    </div>
-  );
+  return <RoleShell>{children}</RoleShell>;
 }
 
 function CreateInvoice() {
@@ -308,11 +215,17 @@ function CreateInvoice() {
 
 function Catalogue({ kind }: { kind: 'products' | 'customers' }) {
   const product = kind === 'products';
+  const { hasPermission } = useAuth();
   const [items, setItems] = useState<any[]>([]);
   const [notice, setNotice] = useState('');
   const [listError, setListError] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const canSubmitForm = product
+    ? hasPermission('products.manage')
+    : (editingId ? hasPermission('customers.update') : hasPermission('customers.create'));
+  const canEditRow = product ? hasPermission('products.manage') : hasPermission('customers.update');
+  const canDeleteCustomer = !product && hasPermission('customers.delete');
   const blank = () =>
     product
       ? { name: '', description: '', hsn_code: '', product_type: 'Goods', unit: 'Nos', default_rate: '', gst_rate: '18' }
@@ -392,7 +305,8 @@ function Catalogue({ kind }: { kind: 'products' | 'customers' }) {
         </div>
       </header>
       <div className="grid">
-        <form className="card" onSubmit={save}>
+        {canSubmitForm && (
+          <form className="card" onSubmit={save}>
           <h2>{editingId ? 'Edit' : 'Add'} {product ? 'product' : 'customer'}</h2>
           {product ? (
             <>
@@ -431,6 +345,7 @@ function Catalogue({ kind }: { kind: 'products' | 'customers' }) {
           </div>
           {notice && <p className="notice">{notice}</p>}
         </form>
+        )}
         <div className="card">
           <h2>Saved {product ? 'products' : 'customers'}</h2>
           {listError && <div className="error">{listError}</div>}
@@ -455,17 +370,19 @@ function Catalogue({ kind }: { kind: 'products' | 'customers' }) {
                   <td>{product ? `₹ ${x.default_rate} / ${x.gst_rate}%` : `${x.area ? x.area + ' · ' : ''}${x.state}`}</td>
                   <td>
                     <div className="row-gap">
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => {
-                          setEditingId(x.id);
-                          setForm(x);
-                        }}
-                      >
-                        Edit
-                      </button>
-                      {!product && (
+                      {canEditRow && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => {
+                            setEditingId(x.id);
+                            setForm(x);
+                          }}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {canDeleteCustomer && (
                         <>
                           <button type="button" className="link-btn" onClick={() => toggleActive(x)}>
                             {x.active ? 'Deactivate' : 'Activate'}
@@ -541,34 +458,52 @@ function Template() {
   );
 }
 
+function HomeRedirect() {
+  const { user, loading, isSupportMode } = useAuth();
+  if (!localStorage.getItem('token')) return <Navigate to="/login" replace />;
+  if (loading) {
+    return (
+      <div className="card" style={{ margin: 32 }}>
+        <p>Loading workspace...</p>
+      </div>
+    );
+  }
+  if (!user) return <Navigate to="/login" replace />;
+  if (user.context_type === 'DEVELOPER' && !isSupportMode) return <Navigate to="/dev" replace />;
+  return <Navigate to="/dashboard" replace />;
+}
+
 function App() {
-  const hasToken = Boolean(localStorage.getItem('token'));
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/onboarding" element={<OnboardingPage />} />
       <Route path="/reset-password" element={<ResetPasswordPage />} />
-      <Route path="/dashboard" element={<DashboardPage Shell={Shell} />} />
-      <Route path="/invoices/new" element={<CreateInvoice />} />
-      <Route path="/party-ledger" element={<CustomerAccountsPage Shell={Shell} />} />
-      <Route path="/accounts" element={<CustomerAccountsPage Shell={Shell} />} />
-      <Route path="/reports" element={<CustomerAccountsPage Shell={Shell} defaultTab="outstanding" />} />
-      <Route path="/payments" element={<PaymentsPage Shell={Shell} />} />
-      <Route path="/products" element={<Catalogue kind="products" />} />
-      <Route path="/customers" element={<Catalogue kind="customers" />} />
-      <Route path="/settings" element={<SettingsPage Shell={Shell} />} />
-      <Route path="/settings/:category" element={<SettingsPage Shell={Shell} />} />
-      <Route path="/voucher-series" element={<VoucherSettingsPage Shell={Shell} />} />
-      <Route path="/template" element={<Template />} />
-      <Route path="/invoices" element={<InvoiceHistoryPage Shell={Shell} />} />
-      <Route path="*" element={hasToken ? <DashboardPage Shell={Shell} /> : <LoginPage />} />
+      <Route path="/accept-invitation" element={<AcceptInvitationPage />} />
+      <Route path="/dev" element={<ProtectedRoute allowedRoles={['DEVELOPER']}><DeveloperConsolePage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/dashboard" element={<ProtectedRoute permission="dashboard.read"><DashboardPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/invoices/new" element={<ProtectedRoute permission="invoices.create"><CreateInvoice /></ProtectedRoute>} />
+      <Route path="/party-ledger" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/accounts" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/reports" element={<ProtectedRoute permission="reports.read"><CustomerAccountsPage Shell={RoleShell} defaultTab="outstanding" /></ProtectedRoute>} />
+      <Route path="/payments" element={<ProtectedRoute permission="payments.read"><PaymentsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/products" element={<ProtectedRoute permission="products.read"><Catalogue kind="products" /></ProtectedRoute>} />
+      <Route path="/customers" element={<ProtectedRoute permission="customers.read"><Catalogue kind="customers" /></ProtectedRoute>} />
+      <Route path="/settings" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><SettingsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/settings/:category" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><SettingsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/voucher-series" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><VoucherSettingsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/template" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><Template /></ProtectedRoute>} />
+      <Route path="/invoices" element={<ProtectedRoute permission="invoices.read"><InvoiceHistoryPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="*" element={<HomeRedirect />} />
     </Routes>
   );
 }
 
 createRoot(document.getElementById('root')!).render(
   <BrowserRouter>
-    <App />
+    <AuthProvider>
+      <App />
+    </AuthProvider>
   </BrowserRouter>
 );

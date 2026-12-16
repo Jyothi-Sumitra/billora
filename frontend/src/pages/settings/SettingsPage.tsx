@@ -18,19 +18,18 @@ import {
 import { api } from '../../services/api';
 import { FinancialYearOption, VoucherSeries } from '../../types';
 import { CustomerAccountsPage } from '../CustomerAccountsPage';
-import { UsersPage } from '../UsersPage';
 import { InvoiceSettingsSection } from './InvoiceSettingsSection';
 import {
   AboutSupportSection,
   AppearanceSettingsSection,
   AuditLogsSection,
   DataManagementSection,
-  DeveloperPortalSection,
   FeedbackSettingsSection,
   NotificationsSettingsSection,
   SecuritySettingsSection,
 } from './OperationsSettingsSections';
 import { ProfileSettingsSection } from './ProfileSettingsSection';
+import { TeamSettingsSection } from './TeamSettingsSection';
 import { applyAppearancePreferences } from './theme';
 import { SettingsBundle } from './types';
 
@@ -41,7 +40,6 @@ interface CategoryDef {
   keywords: string;
   icon: React.ComponentType<{ size?: number }>;
   badge: (b: SettingsBundle) => string;
-  devOnly?: boolean;
 }
 
 const PassthroughShell: React.FC<{ children: React.ReactNode }> = ({ children }) => <>{children}</>;
@@ -65,9 +63,9 @@ const CATEGORIES: CategoryDef[] = [
   },
   {
     id: 'managers',
-    title: 'Manager (Accountant) Access',
-    description: 'Create and manage Accountant (Manager) logins restricted to Create Invoice and Invoice history.',
-    keywords: 'manager accountant user login role permissions access create',
+    title: 'Team Members & Invitations',
+    description: 'Invite Accountants via verified email links, revoke pending invites, and manage team access.',
+    keywords: 'team manager accountant user login role permissions access invite revoke',
     icon: Users,
     badge: (b) => `${b.summary.user_count} Users`,
   },
@@ -135,15 +133,6 @@ const CATEGORIES: CategoryDef[] = [
     icon: MessageSquare,
     badge: () => 'Feedback',
   },
-  {
-    id: 'developer',
-    title: 'Developer Portal (All Accounts)',
-    description: 'View every registered business and user on Jobills, toggle user access, and open any account.',
-    keywords: 'developer accounts businesses users platform admin',
-    icon: Shield,
-    badge: () => 'Developer',
-    devOnly: true,
-  },
 ];
 
 export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children: React.ReactNode }> }) {
@@ -199,38 +188,18 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
     nav(targetPath);
   };
 
-  const isDeveloper = (bundle?.user.role || localStorage.getItem('user_role')) === 'DEVELOPER';
-
   const activeCategory = useMemo(() => CATEGORIES.find((c) => c.id === category) || null, [category]);
 
   const filteredCats = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const visible = CATEGORIES.filter((c) => !c.devOnly || isDeveloper);
-    if (!q) return visible;
-    return visible.filter(
+    if (!q) return CATEGORIES;
+    return CATEGORIES.filter(
       (c) =>
         c.title.toLowerCase().includes(q) ||
         c.description.toLowerCase().includes(q) ||
         c.keywords.toLowerCase().includes(q)
     );
-  }, [search, isDeveloper]);
-
-  if (category === 'developer' && isDeveloper) {
-    return (
-      <Shell>
-        <div className="settings-sub-header">
-          <button type="button" className="secondary" style={{ width: 'auto', margin: 0 }} onClick={() => navigateTo('/settings')}>
-            <ArrowLeft size={15} /> All Settings
-          </button>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 22 }}>Developer Portal (All Accounts)</h1>
-            <p className="muted-note" style={{ margin: '2px 0 0' }}>View every registered business and user on Jobills.</p>
-          </div>
-        </div>
-        <DeveloperPortalSection />
-      </Shell>
-    );
-  }
+  }, [search]);
 
   if (loading) {
     return (
@@ -258,7 +227,7 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
       case 'invoice':
         return <InvoiceSettingsSection bundle={bundle} fys={fys} series={series} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'managers':
-        return <UsersPage Shell={PassthroughShell} embedded />;
+        return <TeamSettingsSection onSaved={loadAll} />;
       case 'reports':
         return <CustomerAccountsPage Shell={PassthroughShell} defaultTab="outstanding" />;
       case 'notifications':
@@ -275,8 +244,6 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <AboutSupportSection bundle={bundle} />;
       case 'feedback':
         return <FeedbackSettingsSection bundle={bundle} />;
-      case 'developer':
-        return <DeveloperPortalSection />;
       default:
         return null;
     }

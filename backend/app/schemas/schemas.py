@@ -464,3 +464,30 @@ class FeedbackIn(BaseModel):
 
 class ThemePreferenceIn(BaseModel):
     theme_mode: str = Field(default="light", pattern=r"^(light|dark)$")
+
+
+class SwitchContextIn(BaseModel):
+    context_type: str = Field(pattern=r"^(BUSINESS|DEVELOPER)$")
+    business_id: int | None = None
+
+
+class SupportSessionCreateIn(BaseModel):
+    business_id: int
+    reason: str = Field(min_length=5, max_length=500)
+    duration_minutes: int = Field(default=30, ge=5, le=120)
+
+
+class BusinessStatusUpdateIn(BaseModel):
+    status: str = Field(pattern=r"^(ACTIVE|SUSPENDED|ARCHIVED)$")
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class InvitationCreateIn(BaseModel):
+    email: EmailStr
+
+
+class InvitationAcceptIn(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
+    full_name: str | None = Field(default=None, min_length=1, max_length=150)
+    password: str | None = None
+    id_token: str | None = Field(default=None, min_length=10)

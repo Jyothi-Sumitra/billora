@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, CheckCircle2, Database, Download, History, Info, KeyRound, LogOut, Mail, MessageSquare, Palette, Shield, ShieldAlert, Trash2, Upload } from 'lucide-react';
 import { API, api, authHeaders, downloadPostBlob, openAuthBlob } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { applyAppearancePreferences } from './theme';
 import { BackupSnapshotMeta, SettingsBundle } from './types';
 
@@ -200,6 +201,7 @@ export function AppearanceSettingsSection({ bundle, onSaved, onDirtyChange }: Ba
 /* 5. Security */
 export function SecuritySettingsSection({ bundle, onSaved, onDirtyChange }: BaseProps) {
   const nav = useNavigate();
+  const { signOut } = useAuth();
   const [sec, setSec] = useState<{
     session_timeout_minutes: number;
     two_factor_ready: boolean;
@@ -258,7 +260,7 @@ export function SecuritySettingsSection({ bundle, onSaved, onDirtyChange }: Base
   const logoutAll = async () => {
     if (!window.confirm('Sign out from all active devices and browsers immediately?')) return;
     await api('/api/auth/logout-all', { method: 'POST' });
-    localStorage.clear();
+    signOut();
     nav('/login');
   };
 
@@ -634,6 +636,7 @@ export function AuditLogsSection({ bundle }: { bundle: SettingsBundle }) {
 /* 8. About & Support (Mailto redirect + Sign Out + Calm Secure Multi-Step Delete Account) */
 export function AboutSupportSection({ bundle }: { bundle: SettingsBundle }) {
   const nav = useNavigate();
+  const { signOut } = useAuth();
   const supportEmail = bundle.support_email || 'jyothisumitravaddi@gmail.com';
   const [deleteStep, setDeleteStep] = useState<0 | 1 | 2>(0);
   const [confirmAck, setConfirmAck] = useState(false);
@@ -661,7 +664,7 @@ export function AboutSupportSection({ bundle }: { bundle: SettingsBundle }) {
           confirm_email: isGoogle ? confirmEmail : null,
         }),
       });
-      localStorage.clear();
+      signOut();
       nav('/login');
     } catch (err) {
       setDelErr((err as Error).message);
@@ -704,7 +707,7 @@ export function AboutSupportSection({ bundle }: { bundle: SettingsBundle }) {
             </li>
           </ul>
           <div className="actions row-gap">
-            <button type="button" className="secondary" onClick={() => { localStorage.clear(); nav('/login'); }}>
+            <button type="button" className="secondary" onClick={() => { signOut(); nav('/login'); }}>
               <LogOut size={14} /> Sign Out
             </button>
             <button

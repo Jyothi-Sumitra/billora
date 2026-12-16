@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { Customer, OutstandingInvoice, PaymentReceipt } from '../types';
 
 export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.ReactNode }> }) {
+  const { hasPermission } = useAuth();
+  const canRecord = hasPermission('payments.record');
+  const canReverse = hasPermission('payments.reverse');
   const [searchParams] = useSearchParams();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerId, setCustomerId] = useState(searchParams.get('customerId') || '');
@@ -269,7 +273,8 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
       </header>
 
       <div className="grid">
-        <form className="card" onSubmit={submit}>
+        {canRecord ? (
+          <form className="card" onSubmit={submit}>
           <h2>{editingPaymentId ? 'Edit Recorded Credit / Payment' : 'Record Verified Receipt'}</h2>
           {error && <div className="error">{error}</div>}
           {notice && <p className="notice">{notice}</p>}
@@ -350,6 +355,12 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
             )}
           </div>
         </form>
+        ) : (
+          <div className="card">
+            <h2>Read-Only Payments View</h2>
+            <p className="muted-note">You can review recorded receipts and vouchers here. Recording or modifying payments is disabled for this session.</p>
+          </div>
+        )}
 
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -436,7 +447,7 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
                 <td>{p.status}{p.settlement_status ? ` (${p.settlement_status})` : ''}</td>
                 <td className="num">₹ {p.amount}</td>
                 <td>
-                  {p.status === 'RECORDED' && (
+                  {p.status === 'RECORDED' && canReverse && (
                     <div className="row-gap">
                       <button className="link-btn" onClick={() => startEdit(p)}>Edit</button>
                       <button className="plain" onClick={() => handleReverse(p)}>Reverse</button>
