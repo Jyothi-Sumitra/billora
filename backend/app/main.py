@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
@@ -85,6 +86,7 @@ from app.schemas import (
     BackupRequestIn,
     BusinessIn,
     BusinessStatusUpdateIn,
+    BusinessSubscriptionUpdateIn,
     ChangePasswordIn,
     CustomerIn,
     CustomerOut,
@@ -105,6 +107,8 @@ from app.schemas import (
     PaymentReceiptOut,
     PaymentReverseIn,
     PaymentUpdateIn,
+    PlatformAdminGrantIn,
+    PlatformSettingsIn,
     ProductIn,
     ProductOut,
     RegisterIn,
@@ -116,6 +120,7 @@ from app.schemas import (
     SettingsProfileIn,
     SettingsSecurityIn,
     SettingsTaxIn,
+    SubscriptionPlanIn,
     SupportSessionCreateIn,
     SwitchContextIn,
     ThemePreferenceIn,
@@ -154,11 +159,30 @@ from app.services.data_mgmt import (
 from app.services.google_auth import verify_google_id_token
 from app.services.mailer import (
     is_email_configured,
+    log_email_delivery,
     send_account_locked_email,
     send_email_best_effort,
     send_failed_attempts_warning_email,
     send_password_reset_email,
     send_registration_otp_email,
+)
+from app.services.platform_ops import (
+    get_business_metadata,
+    get_platform_overview,
+    get_platform_settings_dict,
+    get_system_health,
+    list_backup_status_paginated,
+    list_businesses_paginated,
+    list_email_logs_paginated,
+    list_platform_audit_logs_paginated,
+    list_subscriptions_view,
+    list_support_sessions_paginated,
+    list_users_paginated,
+    record_platform_error,
+    set_platform_admin_access,
+    update_business_subscription,
+    update_platform_settings,
+    upsert_subscription_plan,
 )
 from app.services.financial_year import available_financial_years, date_to_fy_short
 from app.services.dashboard import get_dashboard_data
@@ -365,7 +389,7 @@ def _ensure_postgres_v1_backfill() -> None:
         )
         conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
         ver = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-        if ver != "0008":
+        if ver not in ("0008", "0009"):
             conn.execute(
                 text(
                     "INSERT INTO platform_admins (user_id, is_active, mfa_enforced, notes) "
@@ -400,8 +424,9 @@ def _ensure_postgres_v1_backfill() -> None:
                     "FROM businesses b ON CONFLICT (business_id) DO NOTHING"
                 )
             )
+        if ver != "0009":
             conn.execute(text("DELETE FROM alembic_version"))
-            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0008')"))
+            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0009')"))
 
 
 def _utc_now_naive() -> datetime:
@@ -501,6 +526,24 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+def unhandled_exception_handler(request: Request, exc: Exception):
+    logging.getLogger("jobills.api").exception("Unhandled server exception on %s", request.url.path)
+    try:
+        with next(get_platform_db()) as plat_db:
+            record_platform_error(
+                plat_db,
+                source="API",
+                error_type=type(exc).__name__,
+                summary=str(exc),
+                path=request.url.path,
+                status_code=500,
+            )
+    except Exception:
+        pass
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 @app.get("/health")
 @app.get("/api/health")
 def health():
@@ -508,12 +551,15 @@ def health():
 
 
 @app.get("/api/auth/providers")
-def auth_providers():
+def auth_providers(platform_db: Session = Depends(get_platform_db)):
     s = get_settings()
+    cfg = get_platform_settings_dict(platform_db)
     return {
-        "google_enabled": bool(s.google_client_id),
-        "google_client_id": s.google_client_id or None,
+        "google_enabled": bool(s.google_client_id) and bool(cfg.get("google_signin_enabled", True)),
+        "google_client_id": (s.google_client_id or None) if cfg.get("google_signin_enabled", True) else None,
         "email_configured": is_email_configured(),
+        "registration_enabled": bool(cfg.get("registration_enabled", True)),
+        "maintenance_banner": cfg.get("maintenance_banner") or "",
         "support_email": s.support_email,
     }
 
@@ -524,6 +570,9 @@ def request_register_otp(
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    cfg = get_platform_settings_dict(platform_db)
+    if not cfg.get("registration_enabled", True):
+        raise HTTPException(403, "New business registrations are currently paused by the platform administrator.")
     email = data.email.lower().strip()
     existing = db.query(User).filter(func.lower(User.email) == email, User.deleted_at.is_(None)).first()
     if existing:
@@ -551,11 +600,13 @@ def request_register_otp(
 
     try:
         send_registration_otp_email(email, data.full_name.strip(), otp)
-    except Exception:
+    except Exception as exc:
         platform_db.delete(rec)
         platform_db.commit()
+        log_email_delivery(platform_db, event_type="OTP", recipient_email=email, status="FAILED", error_summary=str(getattr(exc, "detail", exc)))
         raise
 
+    log_email_delivery(platform_db, event_type="OTP", recipient_email=email, status="SENT")
     return {"otp_sent": True, "email": email, "expires_minutes": 10}
 
 
@@ -740,6 +791,9 @@ def google_login(
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    cfg = get_platform_settings_dict(platform_db)
+    if not cfg.get("google_signin_enabled", True):
+        raise HTTPException(403, "Google Sign-In is currently disabled by the platform administrator.")
     info = verify_google_id_token(data.id_token)
     email = info["email"]
     client_ip = request.client.host if request.client else "unknown"
@@ -756,6 +810,8 @@ def google_login(
         u.last_login_at = datetime.now(timezone.utc)
         db.commit()
     else:
+        if not cfg.get("registration_enabled", True):
+            raise HTTPException(403, "New business registrations are currently paused by the platform administrator.")
         u = User(
             email=email,
             full_name=info["full_name"],
@@ -819,13 +875,15 @@ def login(
                 platform_db.add(sec_state)
             sec_state.consecutive_failures += 1
             if sec_state.consecutive_failures == 5:
-                send_failed_attempts_warning_email(u.email, 5, client_ip)
+                sent_ok = send_failed_attempts_warning_email(u.email, 5, client_ip)
                 sec_state.alert_5_sent_at = now
+                log_email_delivery(platform_db, event_type="SECURITY_ALERT", recipient_email=u.email, status="SENT" if sent_ok else "FAILED", business_id=u.business_id)
             elif sec_state.consecutive_failures > 10:
                 sec_state.locked_until = now + timedelta(hours=1)
-                send_account_locked_email(u.email, sec_state.consecutive_failures, client_ip)
+                sent_ok = send_account_locked_email(u.email, sec_state.consecutive_failures, client_ip)
                 sec_state.lock_email_sent_at = now
                 platform_db.commit()
+                log_email_delivery(platform_db, event_type="SECURITY_ALERT", recipient_email=u.email, status="SENT" if sent_ok else "FAILED", business_id=u.business_id)
                 raise HTTPException(
                     429,
                     "Access blocked for 1 hour due to more than 10 failed login attempts. An alert email has been sent.",
@@ -871,10 +929,12 @@ def _issue_and_send_reset_link(request: Request, u: User, platform_db: Session) 
     reset_url = f"{origin}/reset-password?token={raw_token}"
     try:
         send_password_reset_email(u.email, reset_url)
-    except Exception:
+    except Exception as exc:
         platform_db.delete(rec)
         platform_db.commit()
+        log_email_delivery(platform_db, event_type="PASSWORD_RESET", recipient_email=u.email, status="FAILED", business_id=u.business_id, error_summary=str(getattr(exc, "detail", exc)))
         raise
+    log_email_delivery(platform_db, event_type="PASSWORD_RESET", recipient_email=u.email, status="SENT", business_id=u.business_id)
     return {"sent": True, "email": u.email, "expires_minutes": 30}
 
 
@@ -1330,6 +1390,215 @@ def _assert_user_manage_allowed(
             raise HTTPException(403, "Cannot assign Admin role through team management")
 
 
+@app.get("/api/developer/overview")
+def developer_overview(
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return get_platform_overview(db, platform_db)
+
+
+@app.get("/api/developer/businesses")
+def developer_list_businesses(
+    search: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return list_businesses_paginated(db, search=search, status_filter=status, page=page, page_size=page_size)
+
+
+@app.get("/api/developer/businesses/{business_id}")
+def developer_business_detail(
+    business_id: int,
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return get_business_metadata(db, business_id)
+
+
+@app.get("/api/developer/users")
+def developer_list_users(
+    search: str | None = None,
+    role: str | None = None,
+    active: bool | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return list_users_paginated(db, search=search, role_filter=role, active_filter=active, page=page, page_size=page_size)
+
+
+@app.post("/api/developer/users/{user_id}/platform-admin")
+def developer_manage_platform_admin(
+    user_id: int,
+    data: PlatformAdminGrantIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return set_platform_admin_access(
+        db=db,
+        platform_db=platform_db,
+        actor=actor,
+        target_user_id=user_id,
+        grant=data.grant,
+        notes=data.notes,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.get("/api/developer/subscriptions")
+def developer_list_subscriptions(
+    search: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return list_subscriptions_view(db, search=search, status_filter=status, page=page, page_size=page_size)
+
+
+@app.post("/api/developer/subscription-plans")
+def developer_upsert_plan(
+    data: SubscriptionPlanIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return upsert_subscription_plan(
+        db=db,
+        platform_db=platform_db,
+        actor=actor,
+        data=data.model_dump(),
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.put("/api/developer/businesses/{business_id}/subscription")
+def developer_update_subscription(
+    business_id: int,
+    data: BusinessSubscriptionUpdateIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_business_subscription(
+        db=db,
+        platform_db=platform_db,
+        actor=actor,
+        business_id=business_id,
+        data=data.model_dump(),
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.get("/api/developer/system-health")
+def developer_system_health(
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return get_system_health(db, platform_db)
+
+
+@app.get("/api/developer/email-logs")
+def developer_email_logs(
+    search: str | None = None,
+    event_type: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return list_email_logs_paginated(
+        platform_db,
+        search=search,
+        event_type=event_type,
+        status_filter=status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/developer/audit-logs")
+def developer_audit_logs(
+    search: str | None = None,
+    action: str | None = None,
+    entity_type: str | None = None,
+    business_id: int | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return list_platform_audit_logs_paginated(
+        db=db,
+        platform_db=platform_db,
+        search=search,
+        action=action,
+        entity_type=entity_type,
+        business_id=business_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/developer/support-sessions")
+def developer_list_support_sessions(
+    active_only: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return list_support_sessions_paginated(db, active_only=active_only, page=page, page_size=page_size)
+
+
+@app.get("/api/developer/backups")
+def developer_backup_status(
+    search: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+):
+    return list_backup_status_paginated(db, search=search, page=page, page_size=page_size)
+
+
+@app.get("/api/developer/settings")
+def developer_get_settings(
+    _: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return get_platform_settings_dict(platform_db)
+
+
+@app.put("/api/developer/settings")
+def developer_save_settings(
+    data: PlatformSettingsIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_platform_settings(
+        platform_db=platform_db,
+        actor=actor,
+        updates=data.model_dump(exclude_none=True),
+        ip_address=request.client.host if request.client else None,
+    )
+
+
 @app.get("/api/developer/accounts")
 def developer_list_all_accounts(
     _: User = Depends(current_developer),
@@ -1421,6 +1690,8 @@ def developer_toggle_user_active(
         raise HTTPException(404, "User not found")
     if target.id == actor.id:
         raise HTTPException(400, "Cannot deactivate your own Developer account")
+    if get_active_platform_admin(db, target.id):
+        raise HTTPException(400, "Revoke Developer privilege before disabling this user")
     target.active = not target.active
     target.token_version += 1
     if not target.active:
@@ -1542,7 +1813,7 @@ def revoke_support_session(
     platform_db: Session = Depends(get_platform_db),
 ):
     sess = db.get(SupportAccessSession, session_id)
-    if not sess or sess.developer_user_id != actor.id:
+    if not sess:
         raise HTTPException(404, "Support session not found")
     sess.revoked_at = _utc_now_naive()
     db.commit()

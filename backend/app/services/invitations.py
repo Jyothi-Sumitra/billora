@@ -31,6 +31,7 @@ from app.models import (
 from app.services.audit import log_audit
 from app.services.google_auth import verify_google_id_token
 from app.services.mailer import log_email_delivery, send_accountant_invitation_email
+from app.services.platform_ops import get_platform_settings_dict
 
 DEFAULT_INVITE_EXPIRY_HOURS = 24
 
@@ -140,6 +141,7 @@ def create_accountant_invitation(
     if pending:
         raise HTTPException(409, "An active pending invitation already exists for this email. Use Resend or Revoke.")
 
+    expiry_hours = int(get_platform_settings_dict(platform_db).get("default_invite_expiry_hours") or DEFAULT_INVITE_EXPIRY_HOURS)
     raw_token = secrets.token_urlsafe(32)
     inv = BusinessInvitation(
         business_id=business.id,
@@ -147,7 +149,7 @@ def create_accountant_invitation(
         role=MembershipRole.ACCOUNTANT,
         token_hash=_hash_token(raw_token),
         status=InvitationStatus.PENDING,
-        expires_at=now + timedelta(hours=DEFAULT_INVITE_EXPIRY_HOURS),
+        expires_at=now + timedelta(hours=expiry_hours),
         invited_by_user_id=actor.id,
         resent_count=0,
         last_sent_at=now,
@@ -162,7 +164,7 @@ def create_accountant_invitation(
             business_name=business.name,
             inviter_name=actor.full_name,
             invite_url=invite_url,
-            expires_hours=DEFAULT_INVITE_EXPIRY_HOURS,
+            expires_hours=expiry_hours,
         )
     except Exception as exc:
         inv.status = InvitationStatus.SEND_FAILED
@@ -231,10 +233,11 @@ def resend_accountant_invitation(
     check_db_rate_limit(platform_db, resend_bucket, max_attempts=5, window_seconds=3600)
     record_db_rate_failure(platform_db, resend_bucket, max_attempts=5, window_seconds=3600)
 
+    expiry_hours = int(get_platform_settings_dict(platform_db).get("default_invite_expiry_hours") or DEFAULT_INVITE_EXPIRY_HOURS)
     now = _now_naive()
     raw_token = secrets.token_urlsafe(32)
     inv.token_hash = _hash_token(raw_token)
-    inv.expires_at = now + timedelta(hours=DEFAULT_INVITE_EXPIRY_HOURS)
+    inv.expires_at = now + timedelta(hours=expiry_hours)
     inv.status = InvitationStatus.PENDING
     inv.resent_count += 1
     inv.last_sent_at = now
@@ -247,7 +250,7 @@ def resend_accountant_invitation(
             business_name=business.name,
             inviter_name=actor.full_name,
             invite_url=invite_url,
-            expires_hours=DEFAULT_INVITE_EXPIRY_HOURS,
+            expires_hours=expiry_hours,
         )
     except Exception as exc:
         inv.status = InvitationStatus.SEND_FAILED

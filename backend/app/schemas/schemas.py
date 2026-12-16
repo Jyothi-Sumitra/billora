@@ -491,3 +491,36 @@ class InvitationAcceptIn(BaseModel):
     full_name: str | None = Field(default=None, min_length=1, max_length=150)
     password: str | None = None
     id_token: str | None = Field(default=None, min_length=10)
+
+
+class PlatformAdminGrantIn(BaseModel):
+    grant: bool
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class SubscriptionPlanIn(BaseModel):
+    code: str = Field(min_length=2, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
+    name: str = Field(min_length=2, max_length=100)
+    price_inr_monthly: Decimal = Field(default=Decimal("0"), ge=0)
+    price_inr_yearly: Decimal = Field(default=Decimal("0"), ge=0)
+    max_users: int | None = Field(default=None, ge=1)
+    max_invoices_per_month: int | None = Field(default=None, ge=1)
+    features_json: str = Field(default="{}", max_length=2000)
+    active: bool = True
+
+
+class BusinessSubscriptionUpdateIn(BaseModel):
+    plan_code: str = Field(min_length=2, max_length=40)
+    status: str = Field(pattern=r"^(TRIALING|ACTIVE|PAST_DUE|SUSPENDED|CANCELLED|LEGACY_EXEMPT)$")
+    trial_ends_at: date | None = None
+    current_period_start: date | None = None
+    current_period_end: date | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class PlatformSettingsIn(BaseModel):
+    registration_enabled: bool | None = None
+    google_signin_enabled: bool | None = None
+    default_invite_expiry_hours: int | None = Field(default=None, ge=1, le=168)
+    default_support_session_minutes: int | None = Field(default=None, ge=5, le=120)
+    maintenance_banner: str | None = Field(default=None, max_length=400)

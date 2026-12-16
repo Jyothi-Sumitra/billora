@@ -158,3 +158,31 @@ class EmailDeliveryLog(PlatformBase):
     status: Mapped[str] = mapped_column(String(20), index=True)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class PlatformConfig(PlatformBase):
+    """Non-secret platform-wide operational configuration flags managed by Developers."""
+
+    __tablename__ = "platform_configs"
+    __table_args__ = {"schema": "platform"}
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, default="{}")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    updated_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class PlatformErrorEvent(PlatformBase):
+    """Sanitized operational error log for Developer system monitoring (no secrets/tokens)."""
+
+    __tablename__ = "platform_error_events"
+    __table_args__ = {"schema": "platform"}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(40), index=True)
+    path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status_code: Mapped[int] = mapped_column(Integer, default=500)
+    error_type: Mapped[str] = mapped_column(String(100), default="Exception")
+    summary: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

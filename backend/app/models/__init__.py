@@ -48,6 +48,8 @@ from .platform_models import (
     LoginSecurityState,
     PasswordResetToken,
     PlatformAuditLog,
+    PlatformConfig,
+    PlatformErrorEvent,
     PlatformRegisteredBusiness,
     PlatformRegisteredUser,
     RateLimitCounter,
