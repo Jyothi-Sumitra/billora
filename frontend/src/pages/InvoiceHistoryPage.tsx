@@ -30,13 +30,16 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
   const [items, setItems] = useState<InvoiceHistoryRow[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [years, setYears] = useState<FinancialYearOption[]>([]);
-  const [category, setCategory] = useState<'ALL' | 'PAID' | 'UNPAID' | 'PARTIAL' | 'CANCELLED'>('ALL');
+  const [category, setCategory] = useState<'ALL' | 'PAID' | 'UNPAID' | 'PARTIAL' | 'DRAFT' | 'CANCELLED'>('ALL');
   const [customerId, setCustomerId] = useState<string>('');
   const [issueDate, setIssueDate] = useState<string>('');
   const [fy, setFy] = useState<string>('ALL');
   const [q, setQ] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
   const [msg, setMsg] = useState<string>('');
+  const [error, setError] = useState<string>('');
+  const [cancelModalInv, setCancelModalInv] = useState<InvoiceHistoryRow | null>(null);
+  const [cancelReason, setCancelReason] = useState<string>('');
 
   useEffect(() => {
     api<Customer[]>('/api/customers?include_inactive=true').then(setCustomers).catch(() => {});
@@ -45,6 +48,7 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
 
   const load = async () => {
     setLoading(true);
+    setError('');
     try {
       const params = new URLSearchParams();
       params.set('payment_status', category);
@@ -55,7 +59,7 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
       const rows = await api<InvoiceHistoryRow[]>(`/api/invoices?${params.toString()}`);
       setItems(rows);
     } catch (e) {
-      setMsg((e as Error).message);
+      setError((e as Error).message);
     } finally {
       setLoading(false);
     }
@@ -65,15 +69,34 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
     void load();
   }, [category, customerId, issueDate, fy, q]);
 
-  const cancelInv = async (x: InvoiceHistoryRow) => {
-    const reason = window.prompt(`Enter cancellation reason for invoice ${x.number}:`);
-    if (!reason) return;
+  const confirmCancelInv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelModalInv || !cancelReason.trim()) return;
+    setMsg('');
+    setError('');
     try {
-      await api(`/api/invoices/${x.id}/cancel`, { method: 'POST', body: JSON.stringify({ reason }) });
-      setMsg(`Invoice ${x.number} cancelled and reversal entry posted.`);
+      await api(`/api/invoices/${cancelModalInv.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cancelReason.trim() }),
+      });
+      setMsg(`Invoice ${cancelModalInv.number} cancelled and auditable reversal entry posted.`);
+      setCancelModalInv(null);
+      setCancelReason('');
+      void load();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const issueDraftInv = async (x: InvoiceHistoryRow) => {
+    setMsg('');
+    setError('');
+    try {
+      const issued = await api<{ number: string }>(`/api/invoices/${x.id}/issue`, { method: 'POST' });
+      setMsg(`Draft #${x.id} issued as ${issued.number}. Debit entry posted to customer ledger.`);
       void load();
     } catch (e) {
-      setMsg((e as Error).message);
+      setError((e as Error).message);
     }
   };
 
@@ -132,9 +155,12 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
           <h1>Invoice history</h1>
           <p>Categorized view of paid and unpaid invoices — filter by status, party, or exact invoice date.</p>
         </div>
-        <button className="primary" onClick={() => nav('/invoices/new')}>+ Create Invoice</button>
+        {hasPermission('invoices.create') && (
+          <button className="primary" onClick={() => nav('/invoices/new')}>+ Create Invoice</button>
+        )}
       </header>
 
+      {error && <div className="error" style={{ marginBottom: 12 }}>{error}</div>}
       {msg && <p className="notice">{msg}</p>}
 
       <div className="card">
@@ -145,6 +171,7 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
               { id: 'PAID', label: 'Paid Invoices' },
               { id: 'UNPAID', label: 'Unpaid Invoices' },
               { id: 'PARTIAL', label: 'Partially Paid' },
+              { id: 'DRAFT', label: 'Drafts' },
               { id: 'CANCELLED', label: 'Cancelled' },
             ].map((t) => (
               <button
@@ -258,7 +285,7 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => x.customer_id && nav(`/party-ledger?customer_id=${x.customer_id}`)}
+                        onClick={() => x.customer_id && nav(`/party-ledger?customerId=${x.customer_id}`)}
                       >
                         {x.customer_name}
                       </button>
@@ -274,13 +301,31 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
                         <button className="secondary" onClick={() => openAuthBlob(`/api/invoices/${x.id}/pdf`)}>
                           Preview PDF
                         </button>
+                        {x.status === 'draft' && hasPermission('invoices.create') && (
+                          <>
+                            <button className="secondary" onClick={() => nav(`/invoices/${x.id}/edit`)}>
+                              Edit Draft
+                            </button>
+                            <button className="primary" style={{ width: 'auto', margin: 0, padding: '6px 10px' }} onClick={() => void issueDraftInv(x)}>
+                              Issue
+                            </button>
+                          </>
+                        )}
                         {(x.payment_category === 'UNPAID' || x.payment_category === 'PARTIAL') && x.customer_id && hasPermission('payments.record') && (
-                          <button className="secondary" onClick={() => nav(`/payments?customer_id=${x.customer_id}`)}>
+                          <button className="secondary" onClick={() => nav(`/payments?customerId=${x.customer_id}`)}>
                             Record Payment
                           </button>
                         )}
                         {x.status === 'issued' && Number(x.paid_amount) === 0 && hasPermission('invoices.cancel') && (
-                          <button className="plain" onClick={() => cancelInv(x)}>Cancel</button>
+                          <button
+                            className="plain"
+                            onClick={() => {
+                              setCancelModalInv(x);
+                              setCancelReason('');
+                            }}
+                          >
+                            Cancel
+                          </button>
                         )}
                       </div>
                     </td>
@@ -291,6 +336,32 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
           </div>
         )}
       </div>
+
+      {cancelModalInv && (
+        <div className="modal-backdrop">
+          <form className="modal-card" onSubmit={confirmCancelInv}>
+            <h2>Cancel Issued Invoice — {cancelModalInv.number}</h2>
+            <p className="muted-note">
+              Issued invoices are never deleted. Cancelling posts a linked credit reversal entry to{' '}
+              <strong>{cancelModalInv.customer_name}</strong>&apos;s ledger while preserving historical snapshots.
+            </p>
+            <label>
+              Cancellation Reason *
+              <input
+                required
+                minLength={3}
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="e.g. Duplicate order / quantity revised before dispatch"
+              />
+            </label>
+            <div className="row-gap" style={{ marginTop: 12 }}>
+              <button type="submit" className="primary">Confirm Cancellation</button>
+              <button type="button" className="secondary" onClick={() => setCancelModalInv(null)}>Keep Invoice</button>
+            </div>
+          </form>
+        </div>
+      )}
     </Shell>
   );
 }

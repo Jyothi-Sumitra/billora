@@ -501,10 +501,16 @@ class PlatformAdminGrantIn(BaseModel):
 class SubscriptionPlanIn(BaseModel):
     code: str = Field(min_length=2, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
     name: str = Field(min_length=2, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
     price_inr_monthly: Decimal = Field(default=Decimal("0"), ge=0)
     price_inr_yearly: Decimal = Field(default=Decimal("0"), ge=0)
+    trial_days: int = Field(default=14, ge=0, le=365)
+    grace_period_days: int = Field(default=7, ge=0, le=90)
     max_users: int | None = Field(default=None, ge=1)
     max_invoices_per_month: int | None = Field(default=None, ge=1)
+    max_customers: int | None = Field(default=None, ge=1)
+    max_products: int | None = Field(default=None, ge=1)
+    max_storage_mb: int | None = Field(default=None, ge=1)
     features_json: str = Field(default="{}", max_length=2000)
     active: bool = True
 
@@ -515,7 +521,19 @@ class BusinessSubscriptionUpdateIn(BaseModel):
     trial_ends_at: date | None = None
     current_period_start: date | None = None
     current_period_end: date | None = None
+    grace_ends_at: date | None = None
     notes: str | None = Field(default=None, max_length=500)
+    payment_reference: str | None = Field(default=None, max_length=120)
+
+
+class SubscriptionTransitionIn(BaseModel):
+    action: str = Field(pattern=r"^(start_trial|extend_trial|activate|renew|reactivate|mark_past_due|set_grace|suspend|cancel|set_legacy_exempt)$")
+    plan_code: str | None = Field(default=None, min_length=2, max_length=40)
+    trial_days: int | None = Field(default=None, ge=1, le=365)
+    period_days: int | None = Field(default=None, ge=1, le=3660)
+    grace_days: int | None = Field(default=None, ge=1, le=90)
+    notes: str | None = Field(default=None, max_length=500)
+    payment_reference: str | None = Field(default=None, max_length=120)
 
 
 class PlatformSettingsIn(BaseModel):
@@ -524,3 +542,10 @@ class PlatformSettingsIn(BaseModel):
     default_invite_expiry_hours: int | None = Field(default=None, ge=1, le=168)
     default_support_session_minutes: int | None = Field(default=None, ge=5, le=120)
     maintenance_banner: str | None = Field(default=None, max_length=400)
+
+
+class BackgroundJobScheduleUpdateIn(BaseModel):
+    cron_expression: str | None = Field(default=None, min_length=5, max_length=60)
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+    timezone: str | None = Field(default=None, min_length=2, max_length=60)
+    max_retries: int | None = Field(default=None, ge=0, le=10)

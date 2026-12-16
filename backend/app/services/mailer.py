@@ -1,3 +1,4 @@
+import re
 from email.message import EmailMessage
 import smtplib
 from typing import Callable
@@ -157,6 +158,17 @@ def send_accountant_invitation_email(
     send_email(to_email, subject, html, text)
 
 
+def sanitize_log_text(raw: str | None) -> str:
+    s = get_settings()
+    clean = (raw or "").strip()
+    for secret_val in (s.resend_api_key, s.smtp_password, s.secret_key, s.cron_secret):
+        if secret_val and secret_val in clean:
+            clean = clean.replace(secret_val, "[REDACTED]")
+    clean = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1[REDACTED]", clean)
+    clean = re.sub(r"(?i)(token=|otp=|password=)[^\s&]+", r"\1[REDACTED]", clean)
+    return clean[:500]
+
+
 def log_email_delivery(
     platform_db,
     event_type: str,
@@ -169,10 +181,7 @@ def log_email_delivery(
 
     s = get_settings()
     provider = "test" if _TEST_MAIL_HOOK is not None else ("resend" if s.resend_api_key else "smtp")
-    clean_err = (error_summary or "").strip()
-    for secret_val in (s.resend_api_key, s.smtp_password, s.secret_key):
-        if secret_val and secret_val in clean_err:
-            clean_err = clean_err.replace(secret_val, "[REDACTED]")
+    clean_err = sanitize_log_text(error_summary)
     platform_db.add(
         EmailDeliveryLog(
             business_id=business_id,
@@ -180,7 +189,7 @@ def log_email_delivery(
             recipient_email=recipient_email.strip().lower(),
             provider=provider,
             status=status,
-            error_summary=clean_err[:500] or None,
+            error_summary=clean_err or None,
         )
     )
     platform_db.commit()

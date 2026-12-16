@@ -31,6 +31,7 @@ from .models import (
     RolePermission,
     SettlementStatus,
     SubscriptionHistory,
+    SubscriptionNotificationLog,
     SubscriptionPlan,
     SubscriptionStatus,
     SupportAccessSession,
@@ -42,10 +43,13 @@ from .models import (
     VoucherSeriesKind,
 )
 from .platform_models import (
+    BackgroundJobDefinition,
+    BackgroundJobExecution,
     EmailDeliveryLog,
     EmailOtp,
     FeedbackEntry,
     LoginSecurityState,
+    NotificationOutbox,
     PasswordResetToken,
     PlatformAuditLog,
     PlatformConfig,

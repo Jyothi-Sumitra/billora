@@ -10,7 +10,7 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
   const canReverse = hasPermission('payments.reverse');
   const [searchParams] = useSearchParams();
   const [customers, setCustomers] = useState<Customer[]>([]);
-  const [customerId, setCustomerId] = useState(searchParams.get('customerId') || '');
+  const [customerId, setCustomerId] = useState(searchParams.get('customerId') || searchParams.get('customer_id') || '');
 
   const [outstandingBalance, setOutstandingBalance] = useState('0.00');
   const [outstandingDisplay, setOutstandingDisplay] = useState('0.00');
@@ -30,6 +30,8 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
   const [payments, setPayments] = useState<PaymentReceipt[]>([]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [reverseModalPmt, setReverseModalPmt] = useState<PaymentReceipt | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
 
   const loadCustomerPosition = async (cid: string) => {
     if (!cid) return;
@@ -247,19 +249,23 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
     }
   };
 
-  const handleReverse = async (p: PaymentReceipt) => {
-    const reason = window.prompt(`Enter reason to reverse payment ${p.voucher_type}/${p.voucher_number} (₹${p.amount}):`);
-    if (!reason) return;
+  const confirmReverse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reverseModalPmt || !reverseReason.trim()) return;
+    setNotice('');
+    setError('');
     try {
-      await api(`/api/payments/${p.id}/reverse`, {
+      await api(`/api/payments/${reverseModalPmt.id}/reverse`, {
         method: 'POST',
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason: reverseReason.trim() }),
       });
-      setNotice(`Payment ${p.voucher_type}/${p.voucher_number} reversed via auditable adjustment.`);
+      setNotice(`Payment ${reverseModalPmt.voucher_type}/${reverseModalPmt.voucher_number} reversed via auditable adjustment.`);
+      setReverseModalPmt(null);
+      setReverseReason('');
       await loadCustomerPosition(customerId);
       await loadPayments(customerId);
-    } catch (e) {
-      setError((e as Error).message);
+    } catch (err) {
+      setError((err as Error).message);
     }
   };
 
@@ -450,7 +456,15 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
                   {p.status === 'RECORDED' && canReverse && (
                     <div className="row-gap">
                       <button className="link-btn" onClick={() => startEdit(p)}>Edit</button>
-                      <button className="plain" onClick={() => handleReverse(p)}>Reverse</button>
+                      <button
+                        className="plain"
+                        onClick={() => {
+                          setReverseModalPmt(p);
+                          setReverseReason('');
+                        }}
+                      >
+                        Reverse
+                      </button>
                     </div>
                   )}
                 </td>
@@ -459,6 +473,31 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
           </tbody>
         </table>
       </div>
+
+      {reverseModalPmt && (
+        <div className="modal-backdrop">
+          <form className="modal-card" onSubmit={confirmReverse}>
+            <h2>Reverse Payment — {reverseModalPmt.voucher_type}/{reverseModalPmt.voucher_number}</h2>
+            <p className="muted-note">
+              Payments are never deleted. Reversing <strong>₹ {reverseModalPmt.amount}</strong> restores invoice outstanding balances and records an auditable debit adjustment.
+            </p>
+            <label>
+              Reversal Reason *
+              <input
+                required
+                minLength={3}
+                value={reverseReason}
+                onChange={(e) => setReverseReason(e.target.value)}
+                placeholder="e.g. Cheque bounced / bank entry returned"
+              />
+            </label>
+            <div className="row-gap" style={{ marginTop: 12 }}>
+              <button type="submit" className="primary">Confirm Reversal</button>
+              <button type="button" className="secondary" onClick={() => setReverseModalPmt(null)}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
     </Shell>
   );
 }

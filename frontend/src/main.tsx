@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import './styles.css';
 import { API, api, authHeaders, openAuthBlob } from './services/api';
@@ -34,6 +34,9 @@ function Shell({ children }: { children: React.ReactNode }) {
 }
 
 function CreateInvoice() {
+  const { invoiceId } = useParams();
+  const navigate = useNavigate();
+  const [draftId, setDraftId] = useState<number | null>(invoiceId ? Number(invoiceId) : null);
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customer, setCustomer] = useState('');
@@ -49,42 +52,114 @@ function CreateInvoice() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api<Product[]>('/api/products').then(setProducts).catch(() => {});
+    setDraftId(invoiceId ? Number(invoiceId) : null);
+  }, [invoiceId]);
+
+  useEffect(() => {
+    api<Product[]>('/api/products').then((prods) => {
+      setProducts(prods);
+      if (invoiceId) {
+        api<any>(`/api/invoices/${invoiceId}`)
+          .then((inv) => {
+            if (inv.status !== 'draft') {
+              setError('Only draft invoices can be edited. Issued invoices are immutable.');
+              return;
+            }
+            setCustomer(inv.customer_id ? String(inv.customer_id) : '');
+            setIssueDate(inv.issue_date || new Date().toISOString().slice(0, 10));
+            setPlaceOfSupply(inv.place_of_supply || '');
+            setDcNumber(inv.dc_number || '');
+            setTransport(inv.transport || '');
+            setVehicleNumber(inv.vehicle_number || '');
+            if (Array.isArray(inv.items) && inv.items.length > 0) {
+              setRows(
+                inv.items.map((it: any) => {
+                  let snapName = '';
+                  try {
+                    snapName = JSON.parse(it.product_snapshot || '{}')?.name || '';
+                  } catch {}
+                  const matchedProd = prods.find((p) => p.name === snapName || p.hsn_code === it.hsn_code);
+                  return {
+                    product_id: matchedProd ? String(matchedProd.id) : '',
+                    desc_mode: 'custom',
+                    description: it.description || '',
+                    quantity: String(it.quantity || '1'),
+                    rate: String(it.rate || ''),
+                  };
+                }),
+              );
+            }
+          })
+          .catch((e) => setError((e as Error).message));
+      }
+    }).catch(() => {});
     api<Customer[]>('/api/customers?active_only=true').then(setCustomers).catch(() => {});
-  }, []);
+  }, [invoiceId]);
 
   const change = (i: number, k: string, v: string) =>
     setRows((r) => r.map((x, n) => (n === i ? { ...x, [k]: v } : x)));
+
+  const buildPayload = () => ({
+    customer_id: +customer,
+    issue_date: issueDate || null,
+    place_of_supply: placeOfSupply || null,
+    dc_number: dcNumber || null,
+    transport: transport || null,
+    vehicle_number: vehicleNumber || null,
+    items: rows.map((x) => {
+      const prod = products.find((p) => p.id === +x.product_id);
+      const useProdDesc = (x.desc_mode || 'custom') === 'product';
+      return {
+        product_id: x.product_id ? +x.product_id : null,
+        description: useProdDesc ? (prod?.description || prod?.name || '') : (x.description || '').trim(),
+        use_product_description: useProdDesc,
+        quantity: +x.quantity,
+        rate: x.rate ? +x.rate : null,
+      };
+    }),
+  });
+
+  const saveDraftOnly = async () => {
+    setMessage('');
+    setError('');
+    if (!customer) {
+      setError('Please select a customer before saving a draft.');
+      return;
+    }
+    try {
+      const payload = buildPayload();
+      if (draftId) {
+        await api(`/api/invoices/${draftId}`, { method: 'PUT', body: JSON.stringify(payload) });
+        setMessage(`Draft invoice #${draftId} updated.`);
+      } else {
+        const created = await api<{ id: number }>('/api/invoices', { method: 'POST', body: JSON.stringify(payload) });
+        setDraftId(created.id);
+        setMessage(`Saved as draft invoice #${created.id}. You can continue editing or issue it.`);
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setMessage('');
     setError('');
     try {
-      const d = await api('/api/invoices', {
-        method: 'POST',
-        body: JSON.stringify({
-          customer_id: +customer,
-          issue_date: issueDate || null,
-          place_of_supply: placeOfSupply || null,
-          dc_number: dcNumber || null,
-          transport: transport || null,
-          vehicle_number: vehicleNumber || null,
-          items: rows.map((x) => {
-            const prod = products.find((p) => p.id === +x.product_id);
-            const useProdDesc = (x.desc_mode || 'custom') === 'product';
-            return {
-              product_id: +x.product_id,
-              description: useProdDesc ? (prod?.description || prod?.name || '') : (x.description || '').trim(),
-              use_product_description: useProdDesc,
-              quantity: +x.quantity,
-              rate: x.rate ? +x.rate : null,
-            };
-          }),
-        }),
-      });
-      const issued = await api(`/api/invoices/${d.id}/issue`, { method: 'POST' });
+      const payload = buildPayload();
+      let targetId = draftId;
+      if (targetId) {
+        await api(`/api/invoices/${targetId}`, { method: 'PUT', body: JSON.stringify(payload) });
+      } else {
+        const d = await api<{ id: number }>('/api/invoices', { method: 'POST', body: JSON.stringify(payload) });
+        targetId = d.id;
+      }
+      const issued = await api(`/api/invoices/${targetId}/issue`, { method: 'POST' });
+      setDraftId(null);
       setMessage(`Invoice ${issued.number} issued (${issued.voucher_type}). Debit transaction posted to customer ledger.`);
+      if (invoiceId) {
+        setTimeout(() => navigate('/invoices'), 900);
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -94,8 +169,8 @@ function CreateInvoice() {
     <Shell>
       <header>
         <div>
-          <h1>Create invoice</h1>
-          <p>Issuing an invoice automatically assigns the configured voucher series and posts a Debit entry.</p>
+          <h1>{draftId ? `Edit draft invoice #${draftId}` : 'Create invoice'}</h1>
+          <p>Save drafts to refine later, or issue immediately to assign the voucher series and post a Debit entry.</p>
         </div>
       </header>
       <form className="card" onSubmit={submit}>
@@ -204,8 +279,11 @@ function CreateInvoice() {
         >
           <Plus size={16} /> Add item
         </button>
-        <div className="actions">
-          <button className="primary">Generate & issue invoice</button>
+        <div className="actions row-gap">
+          <button type="button" className="secondary" onClick={() => void saveDraftOnly()}>
+            {draftId ? 'Update draft' : 'Save as draft'}
+          </button>
+          <button type="submit" className="primary">Generate &amp; issue invoice</button>
         </div>
         {message && <p className="notice">{message}</p>}
       </form>
@@ -484,6 +562,7 @@ function App() {
       <Route path="/dev" element={<ProtectedRoute allowedRoles={['DEVELOPER']}><DeveloperConsolePage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/dashboard" element={<ProtectedRoute permission="dashboard.read"><DashboardPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/invoices/new" element={<ProtectedRoute permission="invoices.create"><CreateInvoice /></ProtectedRoute>} />
+      <Route path="/invoices/:invoiceId/edit" element={<ProtectedRoute permission="invoices.create"><CreateInvoice /></ProtectedRoute>} />
       <Route path="/party-ledger" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/accounts" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/reports" element={<ProtectedRoute permission="reports.read"><CustomerAccountsPage Shell={RoleShell} defaultTab="outstanding" /></ProtectedRoute>} />

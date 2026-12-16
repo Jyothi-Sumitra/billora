@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   Activity,
   Building2,
+  Clock,
   CreditCard,
   Database,
   History,
@@ -15,7 +16,7 @@ import {
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
-type DevTab = 'businesses' | 'users' | 'subscriptions' | 'monitoring' | 'backups' | 'settings';
+type DevTab = 'businesses' | 'users' | 'subscriptions' | 'jobs' | 'monitoring' | 'backups' | 'settings';
 
 interface Paged<T> {
   items: T[];
@@ -90,10 +91,16 @@ interface PlanRow {
   id: number;
   code: string;
   name: string;
+  description?: string | null;
   price_inr_monthly: string;
   price_inr_yearly: string;
+  trial_days: number;
+  grace_period_days: number;
   max_users: number | null;
   max_invoices_per_month: number | null;
+  max_customers: number | null;
+  max_products: number | null;
+  max_storage_mb: number | null;
   features_json: string;
   active: boolean;
 }
@@ -108,6 +115,21 @@ interface SubscriptionRow {
   status: string;
   trial_ends_at: string | null;
   current_period_end: string | null;
+  grace_ends_at?: string | null;
+  usage?: {
+    invoices_this_month: number;
+    users_effective: number;
+    customers: number;
+    products: number;
+    storage_mb: number;
+  };
+  limits?: {
+    max_users?: number | null;
+    max_invoices_per_month?: number | null;
+    max_customers?: number | null;
+    max_products?: number | null;
+    max_storage_mb?: number | null;
+  };
 }
 
 interface SystemHealthPayload {
@@ -203,6 +225,10 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [supportModalBiz, setSupportModalBiz] = useState<{ id: number; name: string } | null>(null);
   const [supportReason, setSupportReason] = useState('');
   const [supportMinutes, setSupportMinutes] = useState(30);
+  const [suspendModalBiz, setSuspendModalBiz] = useState<BusinessRow | null>(null);
+  const [suspendReason, setSuspendReason] = useState('');
+  const [devGrantModalUser, setDevGrantModalUser] = useState<UserRow | null>(null);
+  const [devGrantNotes, setDevGrantNotes] = useState('');
 
   // Users state
   const [userSearch, setUserSearch] = useState('');
@@ -216,9 +242,35 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [subPage, setSubPage] = useState(1);
   const [subs, setSubs] = useState<Paged<SubscriptionRow> & { plans: PlanRow[]; history: any[] }>({ items: [], plans: [], history: [], total: 0, page: 1, page_size: 20 });
   const [editSubRow, setEditSubRow] = useState<SubscriptionRow | null>(null);
-  const [subForm, setSubForm] = useState({ plan_code: 'FREE_LEGACY', status: 'LEGACY_EXEMPT', trial_ends_at: '', current_period_end: '', notes: '' });
+  const [subForm, setSubForm] = useState({ plan_code: 'FREE_LEGACY', status: 'LEGACY_EXEMPT', trial_ends_at: '', current_period_end: '', grace_ends_at: '', notes: '' });
+  const [transitionSubRow, setTransitionSubRow] = useState<SubscriptionRow | null>(null);
+  const [transitionForm, setTransitionForm] = useState({
+    action: 'start_trial',
+    plan_code: 'FREE_LEGACY',
+    trial_days: '14',
+    period_days: '30',
+    grace_days: '7',
+    payment_reference: '',
+    notes: '',
+  });
   const [planModalOpen, setPlanModalOpen] = useState(false);
-  const [planForm, setPlanForm] = useState({ code: '', name: '', price_inr_monthly: '0', price_inr_yearly: '0', max_users: '', max_invoices_per_month: '', active: true });
+  const [planForm, setPlanForm] = useState({
+    code: '',
+    name: '',
+    description: '',
+    price_inr_monthly: '0',
+    price_inr_yearly: '0',
+    trial_days: '14',
+    grace_period_days: '7',
+    max_users: '',
+    max_invoices_per_month: '',
+    max_customers: '',
+    max_products: '',
+    max_storage_mb: '',
+    feature_backups: true,
+    feature_reports: true,
+    active: true,
+  });
 
   // Monitoring & Email Logs
   const [emailSearch, setEmailSearch] = useState('');
@@ -233,6 +285,59 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [backups, setBackups] = useState<Paged<BackupRow>>({ items: [], total: 0, page: 1, page_size: 20 });
   const [supportPage, setSupportPage] = useState(1);
   const [supportSessions, setSupportSessions] = useState<Paged<SupportSessionRow>>({ items: [], total: 0, page: 1, page_size: 20 });
+
+  // Background Jobs & Notification Outbox
+  const [jobFilterKey, setJobFilterKey] = useState('');
+  const [jobsPage, setJobsPage] = useState(1);
+  const [jobsData, setJobsData] = useState<{
+    jobs: {
+      job_key: string;
+      name: string;
+      job_type: string;
+      description: string;
+      cron_expression: string;
+      interval_minutes: number;
+      timezone: string;
+      is_paused: boolean;
+      max_retries: number;
+      last_run_at: string | null;
+      next_run_at: string | null;
+      last_status: string;
+      last_duration_ms: number | null;
+      last_error: string | null;
+      retry_count: number;
+      is_locked: boolean;
+    }[];
+    history: Paged<{
+      id: number;
+      job_key: string;
+      trigger_source: string;
+      status: string;
+      attempt: number;
+      max_retries: number;
+      started_at: string | null;
+      finished_at: string | null;
+      duration_ms: number | null;
+      summary: Record<string, any> | null;
+      error_message: string | null;
+      next_retry_at: string | null;
+    }>;
+    outbox_summary: { pending_or_retrying: number; sent: number; failed_permanent: number };
+    outbox: {
+      id: number;
+      business_id: number | null;
+      notification_type: string;
+      recipient_email: string;
+      subject: string;
+      status: string;
+      attempt_count: number;
+      max_attempts: number;
+      next_retry_at: string | null;
+      last_error: string | null;
+      created_at: string | null;
+      sent_at: string | null;
+    }[];
+  }>({ jobs: [], history: { items: [], total: 0, page: 1, page_size: 25 }, outbox_summary: { pending_or_retrying: 0, sent: 0, failed_permanent: 0 }, outbox: [] });
 
   // Audit, Feedback & Platform Settings
   const [auditSearch, setAuditSearch] = useState('');
@@ -293,6 +398,12 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
     setSupportSessions(sRes);
   };
 
+  const loadJobs = async (jp = jobsPage, jKey = jobFilterKey) => {
+    const q = new URLSearchParams({ page: String(jp), page_size: '25' });
+    if (jKey) q.set('job_key', jKey);
+    setJobsData(await api(`/api/developer/jobs?${q}`));
+  };
+
   const loadAuditAndFeedback = async (ap = auditPage) => {
     const qA = new URLSearchParams({ page: String(ap), page_size: '25' });
     if (auditSearch.trim()) qA.set('search', auditSearch.trim());
@@ -316,6 +427,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
     if (tab === 'businesses') void loadBusinesses(bizPage).catch((e) => setErr((e as Error).message));
     else if (tab === 'users') void loadUsers(userPage).catch((e) => setErr((e as Error).message));
     else if (tab === 'subscriptions') void loadSubscriptions(subPage).catch((e) => setErr((e as Error).message));
+    else if (tab === 'jobs') void loadJobs(jobsPage, jobFilterKey).catch((e) => setErr((e as Error).message));
     else if (tab === 'monitoring') {
       void Promise.all([loadHeader(), loadEmailLogs(emailPage)]).catch((e) => setErr((e as Error).message));
     } else if (tab === 'backups') void loadBackupsAndSupport(bkpPage, supportPage).catch((e) => setErr((e as Error).message));
@@ -325,23 +437,41 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   }, [tab]);
 
   const toggleBusinessStatus = async (b: BusinessRow) => {
+    if (b.status === 'ACTIVE') {
+      setSuspendModalBiz(b);
+      setSuspendReason('Administrative suspension');
+      return;
+    }
     setMsg('');
     setErr('');
-    const nextStatus = b.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-    const reason =
-      nextStatus === 'SUSPENDED'
-        ? window.prompt(`Reason for suspending ${b.name}:`, 'Administrative suspension') || ''
-        : '';
-    if (nextStatus === 'SUSPENDED' && !reason.trim()) return;
     try {
       await api(`/api/developer/businesses/${b.id}/status`, {
         method: 'POST',
-        body: JSON.stringify({ status: nextStatus, reason: reason || null }),
+        body: JSON.stringify({ status: 'ACTIVE', reason: null }),
       });
-      setMsg(`${b.name} is now ${nextStatus}.`);
+      setMsg(`${b.name} is now ACTIVE.`);
       await Promise.all([loadHeader(), loadBusinesses(bizPage)]);
     } catch (e) {
       setErr((e as Error).message);
+    }
+  };
+
+  const confirmSuspendBusiness = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!suspendModalBiz || !suspendReason.trim()) return;
+    setMsg('');
+    setErr('');
+    try {
+      await api(`/api/developer/businesses/${suspendModalBiz.id}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status: 'SUSPENDED', reason: suspendReason.trim() }),
+      });
+      setMsg(`${suspendModalBiz.name} is now SUSPENDED.`);
+      setSuspendModalBiz(null);
+      setSuspendReason('');
+      await Promise.all([loadHeader(), loadBusinesses(bizPage)]);
+    } catch (ex) {
+      setErr((ex as Error).message);
     }
   };
 
@@ -388,24 +518,28 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
     }
   };
 
-  const toggleDeveloperGrant = async (u: UserRow) => {
-    const grant = !u.is_developer;
-    const promptTxt = grant
-      ? `Enter authorization notes for granting Developer privilege to ${u.email}:`
-      : `Enter reason for revoking Developer privilege from ${u.email}:`;
-    const notes = window.prompt(promptTxt, grant ? 'Authorized platform administrator' : 'Access review');
-    if (notes === null) return;
+  const toggleDeveloperGrant = (u: UserRow) => {
+    setDevGrantModalUser(u);
+    setDevGrantNotes(u.is_developer ? 'Access review' : 'Authorized platform administrator');
+  };
+
+  const confirmDeveloperGrant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!devGrantModalUser) return;
+    const grant = !devGrantModalUser.is_developer;
     setMsg('');
     setErr('');
     try {
-      await api(`/api/developer/users/${u.id}/platform-admin`, {
+      await api(`/api/developer/users/${devGrantModalUser.id}/platform-admin`, {
         method: 'POST',
-        body: JSON.stringify({ grant, notes }),
+        body: JSON.stringify({ grant, notes: devGrantNotes.trim() || null }),
       });
-      setMsg(`${grant ? 'Granted' : 'Revoked'} Developer access for ${u.email}.`);
+      setMsg(`${grant ? 'Granted' : 'Revoked'} Developer access for ${devGrantModalUser.email}.`);
+      setDevGrantModalUser(null);
+      setDevGrantNotes('');
       await Promise.all([loadHeader(), loadUsers(userPage)]);
-    } catch (e) {
-      setErr((e as Error).message);
+    } catch (ex) {
+      setErr((ex as Error).message);
     }
   };
 
@@ -422,11 +556,55 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
           status: subForm.status,
           trial_ends_at: subForm.trial_ends_at || null,
           current_period_end: subForm.current_period_end || null,
+          grace_ends_at: subForm.grace_ends_at || null,
           notes: subForm.notes || null,
         }),
       });
       setMsg(`Updated subscription for ${editSubRow.business_name}.`);
       setEditSubRow(null);
+      await Promise.all([loadHeader(), loadSubscriptions(subPage)]);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+
+  const runLifecycleTransition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transitionSubRow) return;
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<{ business_id: number; status: string; plan?: { code?: string }; plan_code?: string }>(
+        `/api/developer/businesses/${transitionSubRow.business_id}/subscription/transition`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            action: transitionForm.action,
+            plan_code: transitionForm.plan_code || null,
+            trial_days: transitionForm.trial_days ? Number(transitionForm.trial_days) : null,
+            period_days: transitionForm.period_days ? Number(transitionForm.period_days) : null,
+            grace_days: transitionForm.grace_days ? Number(transitionForm.grace_days) : null,
+            payment_reference: transitionForm.payment_reference || null,
+            notes: transitionForm.notes || null,
+          }),
+        },
+      );
+      setMsg(`${transitionSubRow.business_name} transitioned to ${res.status} (${res.plan?.code ?? res.plan_code ?? transitionForm.plan_code}).`);
+      setTransitionSubRow(null);
+      await Promise.all([loadHeader(), loadSubscriptions(subPage)]);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+
+  const runLifecycleSweep = async () => {
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<{ evaluated?: number; processed?: number; transitioned: number }>('/api/developer/subscriptions/process-lifecycle', {
+        method: 'POST',
+      });
+      setMsg(`Lifecycle sweep complete: checked ${res.evaluated ?? res.processed ?? 0} businesses, transitioned ${res.transitioned}.`);
       await Promise.all([loadHeader(), loadSubscriptions(subPage)]);
     } catch (ex) {
       setErr((ex as Error).message);
@@ -443,10 +621,17 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
         body: JSON.stringify({
           code: planForm.code,
           name: planForm.name,
+          description: planForm.description || null,
           price_inr_monthly: Number(planForm.price_inr_monthly || 0),
           price_inr_yearly: Number(planForm.price_inr_yearly || 0),
+          trial_days: Number(planForm.trial_days || 14),
+          grace_period_days: Number(planForm.grace_period_days || 7),
           max_users: planForm.max_users ? Number(planForm.max_users) : null,
           max_invoices_per_month: planForm.max_invoices_per_month ? Number(planForm.max_invoices_per_month) : null,
+          max_customers: planForm.max_customers ? Number(planForm.max_customers) : null,
+          max_products: planForm.max_products ? Number(planForm.max_products) : null,
+          max_storage_mb: planForm.max_storage_mb ? Number(planForm.max_storage_mb) : null,
+          features_json: JSON.stringify({ backups: planForm.feature_backups, reports: planForm.feature_reports }),
           active: planForm.active,
         }),
       });
@@ -465,6 +650,36 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
       await api(`/api/developer/support-sessions/${id}/revoke`, { method: 'POST' });
       setMsg(`Support session #${id} revoked.`);
       await Promise.all([loadHeader(), loadBackupsAndSupport(bkpPage, supportPage)]);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+
+  const runJobNow = async (jobKey: string, action: 'run' | 'retry' | 'pause' | 'resume') => {
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<any>(`/api/developer/jobs/${jobKey}/${action}`, { method: 'POST' });
+      setMsg(
+        action === 'pause'
+          ? `Job '${jobKey}' paused.`
+          : action === 'resume'
+            ? `Job '${jobKey}' resumed.`
+            : `Job '${jobKey}' (${action}) -> ${res.status || 'DONE'}.`,
+      );
+      await loadJobs(jobsPage, jobFilterKey);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+
+  const retryOutbox = async (id: number) => {
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<{ status: string }>(`/api/developer/notifications/outbox/${id}/retry`, { method: 'POST' });
+      setMsg(`Outbox notification #${id} -> ${res.status}.`);
+      await loadJobs(jobsPage, jobFilterKey);
     } catch (ex) {
       setErr((ex as Error).message);
     }
@@ -541,6 +756,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
           ['businesses', 'Businesses', Building2],
           ['users', 'Users & Access', Users],
           ['subscriptions', 'Subscriptions', CreditCard],
+          ['jobs', 'Background Jobs', Clock],
           ['monitoring', 'Monitoring & Email Logs', Activity],
           ['backups', 'Backups & Support', Database],
           ['settings', 'Audit & Settings', Settings],
@@ -731,25 +947,85 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                 type="button"
                 className="primary"
                 style={{ width: 'auto', margin: 0 }}
-                onClick={() => { setPlanForm({ code: '', name: '', price_inr_monthly: '0', price_inr_yearly: '0', max_users: '', max_invoices_per_month: '', active: true }); setPlanModalOpen(true); }}
+                onClick={() => {
+                  setPlanForm({
+                    code: '',
+                    name: '',
+                    description: '',
+                    price_inr_monthly: '0',
+                    price_inr_yearly: '0',
+                    trial_days: '14',
+                    grace_period_days: '7',
+                    max_users: '',
+                    max_invoices_per_month: '',
+                    max_customers: '',
+                    max_products: '',
+                    max_storage_mb: '',
+                    feature_backups: true,
+                    feature_reports: true,
+                    active: true,
+                  });
+                  setPlanModalOpen(true);
+                }}
               >
                 + Add / Update Plan
               </button>
             </div>
             <div style={{ overflowX: 'auto' }}>
               <table>
-                <thead><tr><th>Code</th><th>Name</th><th>Monthly (INR)</th><th>Yearly (INR)</th><th>Limits</th><th>Status</th></tr></thead>
+                <thead><tr><th>Code</th><th>Name & Trial/Grace</th><th>Monthly / Yearly</th><th>Quotas</th><th>Features</th><th>Status</th><th /></tr></thead>
                 <tbody>
-                  {subs.plans.map((pl) => (
-                    <tr key={pl.id}>
-                      <td><strong>{pl.code}</strong></td>
-                      <td>{pl.name}</td>
-                      <td>₹{pl.price_inr_monthly}</td>
-                      <td>₹{pl.price_inr_yearly}</td>
-                      <td>{pl.max_users ? `${pl.max_users} users` : 'Unlimited'} · {pl.max_invoices_per_month ? `${pl.max_invoices_per_month} inv/mo` : 'Unlimited'}</td>
-                      <td><span className={`badge ${pl.active ? 'badge-paid' : 'badge-muted'}`}>{pl.active ? 'Active' : 'Inactive'}</span></td>
-                    </tr>
-                  ))}
+                  {subs.plans.map((pl) => {
+                    let featObj: Record<string, boolean> = { backups: true, reports: true };
+                    try { featObj = { ...featObj, ...(JSON.parse(pl.features_json || '{}') || {}) }; } catch {}
+                    return (
+                      <tr key={pl.id}>
+                        <td><strong>{pl.code}</strong></td>
+                        <td>
+                          {pl.name}
+                          <br /><small className="muted-note">Trial {pl.trial_days ?? 14}d · Grace {pl.grace_period_days ?? 7}d</small>
+                        </td>
+                        <td>₹{pl.price_inr_monthly} / ₹{pl.price_inr_yearly}</td>
+                        <td>
+                          <small>
+                            {pl.max_users ?? '∞'} users · {pl.max_invoices_per_month ?? '∞'} inv/mo<br />
+                            {pl.max_customers ?? '∞'} cust · {pl.max_products ?? '∞'} prod · {pl.max_storage_mb ? `${pl.max_storage_mb}MB` : '∞'}
+                          </small>
+                        </td>
+                        <td><small>{Object.entries(featObj).filter(([, v]) => v).map(([k]) => k).join(', ') || 'core'}</small></td>
+                        <td><span className={`badge ${pl.active ? 'badge-paid' : 'badge-muted'}`}>{pl.active ? 'Active' : 'Inactive'}</span></td>
+                        <td>
+                          <button
+                            type="button"
+                            className="secondary"
+                            style={{ width: 'auto', margin: 0, padding: '4px 10px' }}
+                            onClick={() => {
+                              setPlanForm({
+                                code: pl.code,
+                                name: pl.name,
+                                description: pl.description || '',
+                                price_inr_monthly: String(pl.price_inr_monthly || '0'),
+                                price_inr_yearly: String(pl.price_inr_yearly || '0'),
+                                trial_days: String(pl.trial_days ?? 14),
+                                grace_period_days: String(pl.grace_period_days ?? 7),
+                                max_users: pl.max_users != null ? String(pl.max_users) : '',
+                                max_invoices_per_month: pl.max_invoices_per_month != null ? String(pl.max_invoices_per_month) : '',
+                                max_customers: pl.max_customers != null ? String(pl.max_customers) : '',
+                                max_products: pl.max_products != null ? String(pl.max_products) : '',
+                                max_storage_mb: pl.max_storage_mb != null ? String(pl.max_storage_mb) : '',
+                                feature_backups: Boolean(featObj.backups),
+                                feature_reports: Boolean(featObj.reports),
+                                active: pl.active,
+                              });
+                              setPlanModalOpen(true);
+                            }}
+                          >
+                            Edit
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -758,7 +1034,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
           <div className="card">
             <div className="card-head-row" style={{ flexWrap: 'wrap', gap: 10 }}>
               <h2 style={{ margin: 0 }}>Business Subscriptions ({subs.total})</h2>
-              <div className="row-gap">
+              <div className="row-gap" style={{ flexWrap: 'wrap' }}>
                 <div className="settings-search-wrap" style={{ width: 200 }}>
                   <Search size={14} />
                   <input value={subSearch} onChange={(e) => setSubSearch(e.target.value)} placeholder="Search business or plan" />
@@ -773,41 +1049,263 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                   <option value="CANCELLED">CANCELLED</option>
                 </select>
                 <button type="button" className="secondary" style={{ margin: 0 }} onClick={() => { setSubPage(1); void loadSubscriptions(1); }}>Apply</button>
+                <button type="button" className="secondary" style={{ margin: 0 }} onClick={() => void runLifecycleSweep()}>Run Lifecycle Sweep</button>
               </div>
             </div>
             <div style={{ overflowX: 'auto' }}>
               <table>
-                <thead><tr><th>Business</th><th>Plan</th><th>Status</th><th>Trial Ends</th><th>Period Ends</th><th /></tr></thead>
+                <thead><tr><th>Business</th><th>Plan</th><th>Status</th><th>Usage vs Quotas</th><th>Dates (Trial / Period / Grace)</th><th /></tr></thead>
                 <tbody>
                   {subs.items.map((s) => (
                     <tr key={s.id}>
                       <td><strong>{s.business_name}</strong><br /><small className="muted-note">{s.business_status}</small></td>
                       <td>{s.plan_code} · {s.plan_name}</td>
                       <td><span className="badge badge-invoice">{s.status}</span></td>
-                      <td>{s.trial_ends_at ? s.trial_ends_at.slice(0, 10) : '-'}</td>
-                      <td>{s.current_period_end ? s.current_period_end.slice(0, 10) : '-'}</td>
                       <td>
-                        <button
-                          type="button"
-                          className="secondary"
-                          style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
-                          onClick={() => {
-                            setEditSubRow(s);
-                            setSubForm({
-                              plan_code: s.plan_code,
-                              status: s.status,
-                              trial_ends_at: s.trial_ends_at ? s.trial_ends_at.slice(0, 10) : '',
-                              current_period_end: s.current_period_end ? s.current_period_end.slice(0, 10) : '',
-                              notes: '',
-                            });
-                          }}
-                        >
-                          Manage
-                        </button>
+                        {s.usage ? (
+                          <small>
+                            {s.usage.invoices_this_month}/{s.limits?.max_invoices_per_month ?? '∞'} inv · {s.usage.users_effective}/{s.limits?.max_users ?? '∞'} users<br />
+                            {s.usage.customers}/{s.limits?.max_customers ?? '∞'} cust · {s.usage.products}/{s.limits?.max_products ?? '∞'} prod · {s.usage.storage_mb}/{s.limits?.max_storage_mb ?? '∞'}MB
+                          </small>
+                        ) : '-'}
+                      </td>
+                      <td>
+                        <small>
+                          T: {s.trial_ends_at ? s.trial_ends_at.slice(0, 10) : '-'} · P: {s.current_period_end ? s.current_period_end.slice(0, 10) : '-'}
+                          {s.grace_ends_at ? ` · G: ${s.grace_ends_at.slice(0, 10)}` : ''}
+                        </small>
+                      </td>
+                      <td>
+                        <div className="row-gap">
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
+                            onClick={() => {
+                              setTransitionSubRow(s);
+                              setTransitionForm({
+                                action: s.status === 'TRIALING' ? 'extend_trial' : 'activate',
+                                plan_code: s.plan_code,
+                                trial_days: '14',
+                                period_days: '30',
+                                grace_days: '7',
+                                payment_reference: '',
+                                notes: '',
+                              });
+                            }}
+                          >
+                            Lifecycle
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
+                            onClick={() => {
+                              setEditSubRow(s);
+                              setSubForm({
+                                plan_code: s.plan_code,
+                                status: s.status,
+                                trial_ends_at: s.trial_ends_at ? s.trial_ends_at.slice(0, 10) : '',
+                                current_period_end: s.current_period_end ? s.current_period_end.slice(0, 10) : '',
+                                grace_ends_at: s.grace_ends_at ? s.grace_ends_at.slice(0, 10) : '',
+                                notes: '',
+                              });
+                            }}
+                          >
+                            Edit
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
                   {subs.items.length === 0 && <tr><td colSpan={6} className="muted-note">No subscriptions matched.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>Recent Subscription History ({subs.history?.length ?? 0})</h2>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead><tr><th>When</th><th>Business ID</th><th>Event</th><th>Period End</th><th>Payment Ref</th><th>Notes</th></tr></thead>
+                <tbody>
+                  {(subs.history || []).map((h: any) => (
+                    <tr key={h.id}>
+                      <td><small>{fmtDate(h.created_at)}</small></td>
+                      <td>#{h.business_id}</td>
+                      <td><strong>{h.event_type}</strong></td>
+                      <td><small>{h.effective_to ? String(h.effective_to).slice(0, 10) : '-'}</small></td>
+                      <td><small>{h.payment_reference || '-'}</small></td>
+                      <td><small>{h.notes || '-'}</small></td>
+                    </tr>
+                  ))}
+                  {(!subs.history || subs.history.length === 0) && <tr><td colSpan={6} className="muted-note">No subscription lifecycle events recorded yet.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3B: BACKGROUND JOBS */}
+      {tab === 'jobs' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <div className="summary-strip">
+            <div className="summary-box"><span>Scheduled Jobs</span><strong>{jobsData.jobs.length}</strong></div>
+            <div className="summary-box"><span>Outbox Pending / Retrying</span><strong>{jobsData.outbox_summary.pending_or_retrying}</strong></div>
+            <div className="summary-box"><span>Outbox Sent</span><strong>{jobsData.outbox_summary.sent}</strong></div>
+            <div className="summary-box"><span>Outbox Failed Permanent</span><strong>{jobsData.outbox_summary.failed_permanent}</strong></div>
+          </div>
+
+          <div className="card">
+            <div className="card-head-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <h2 style={{ margin: 0 }}>Scheduled Background Jobs ({jobsData.jobs.length})</h2>
+                <small className="muted-note">Serverless-safe PostgreSQL leased jobs (cron & manual triggers; retries + stale-lock recovery enabled).</small>
+              </div>
+              <button type="button" className="secondary" style={{ margin: 0 }} onClick={() => void loadJobs(jobsPage, jobFilterKey)}>
+                Refresh
+              </button>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Job & Type</th>
+                    <th>Schedule (Cron / TZ)</th>
+                    <th>Last Run / Next Run</th>
+                    <th>Status & Duration</th>
+                    <th>Retries / Last Error</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {jobsData.jobs.map((j) => (
+                    <tr key={j.job_key}>
+                      <td>
+                        <strong>{j.name}</strong><br />
+                        <small className="muted-note"><code>{j.job_key}</code> · {j.job_type}</small>
+                      </td>
+                      <td>
+                        <code>{j.cron_expression}</code> ({j.interval_minutes}m)<br />
+                        <small className="muted-note">{j.timezone}</small>
+                      </td>
+                      <td>
+                        <small>Last: {fmtDate(j.last_run_at)}</small><br />
+                        <small className="muted-note">Next: {fmtDate(j.next_run_at)}</small>
+                      </td>
+                      <td>
+                        <span className={`badge ${j.last_status === 'SUCCEEDED' ? 'badge-paid' : j.last_status === 'PAUSED' ? 'badge-muted' : 'badge-invoice'}`}>
+                          {j.last_status}
+                        </span>
+                        <br /><small className="muted-note">{j.last_duration_ms !== null ? `${j.last_duration_ms} ms` : '-'}</small>
+                      </td>
+                      <td>
+                        <small>Retries: {j.retry_count} / {j.max_retries}</small>
+                        {j.last_error && <><br /><small style={{ color: '#b42318' }}>{j.last_error}</small></>}
+                      </td>
+                      <td>
+                        <div className="row-gap" style={{ flexWrap: 'wrap' }}>
+                          <button type="button" className="primary" style={{ width: 'auto', margin: 0, padding: '4px 10px' }} onClick={() => void runJobNow(j.job_key, 'run')}>
+                            Run Now
+                          </button>
+                          {(j.last_status === 'FAILED' || j.last_status === 'RETRYING') && (
+                            <button type="button" className="secondary" style={{ width: 'auto', margin: 0, padding: '4px 10px' }} onClick={() => void runJobNow(j.job_key, 'retry')}>
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="secondary"
+                            style={{ width: 'auto', margin: 0, padding: '4px 10px' }}
+                            onClick={() => void runJobNow(j.job_key, j.is_paused ? 'resume' : 'pause')}
+                          >
+                            {j.is_paused ? 'Resume' : 'Pause'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-head-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <h2 style={{ margin: 0 }}>Job Execution History ({jobsData.history.total})</h2>
+              <select
+                value={jobFilterKey}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setJobFilterKey(val);
+                  setJobsPage(1);
+                  void loadJobs(1, val);
+                }}
+                style={{ width: 240, margin: 0 }}
+              >
+                <option value="">All Jobs</option>
+                {jobsData.jobs.map((j) => (
+                  <option key={j.job_key} value={j.job_key}>{j.name}</option>
+                ))}
+              </select>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead><tr><th>When</th><th>Job</th><th>Trigger</th><th>Attempt</th><th>Status</th><th>Duration</th><th>Summary / Error</th></tr></thead>
+                <tbody>
+                  {jobsData.history.items.map((h) => (
+                    <tr key={h.id}>
+                      <td><small>{fmtDate(h.started_at)}</small></td>
+                      <td><code>{h.job_key}</code></td>
+                      <td>{h.trigger_source}</td>
+                      <td>{h.attempt}/{h.max_retries + 1}</td>
+                      <td><span className={`badge ${h.status === 'SUCCEEDED' ? 'badge-paid' : 'badge-muted'}`}>{h.status}</span></td>
+                      <td>{h.duration_ms !== null ? `${h.duration_ms} ms` : '-'}</td>
+                      <td>
+                        <small>
+                          {h.error_message || (h.summary ? JSON.stringify(h.summary) : '-')}
+                          {h.next_retry_at ? ` · Next retry: ${fmtDate(h.next_retry_at)}` : ''}
+                        </small>
+                      </td>
+                    </tr>
+                  ))}
+                  {jobsData.history.items.length === 0 && <tr><td colSpan={7} className="muted-note">No job executions recorded yet.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <div className="row-gap" style={{ marginTop: 12 }}>
+              <button type="button" className="secondary" disabled={jobsPage <= 1} onClick={() => { const p = jobsPage - 1; setJobsPage(p); void loadJobs(p, jobFilterKey); }}>Previous</button>
+              <span className="muted-note">Page {jobsData.history.page} of {Math.max(1, Math.ceil(jobsData.history.total / jobsData.history.page_size))}</span>
+              <button type="button" className="secondary" disabled={jobsPage * jobsData.history.page_size >= jobsData.history.total} onClick={() => { const p = jobsPage + 1; setJobsPage(p); void loadJobs(p, jobFilterKey); }}>Next</button>
+            </div>
+          </div>
+
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>Notification Outbox & Retries ({jobsData.outbox.length})</h2>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead><tr><th>Type</th><th>Recipient</th><th>Subject</th><th>Status</th><th>Attempts</th><th>Last Error</th><th /></tr></thead>
+                <tbody>
+                  {jobsData.outbox.map((o) => (
+                    <tr key={o.id}>
+                      <td><strong>{o.notification_type}</strong></td>
+                      <td>{o.recipient_email}</td>
+                      <td><small>{o.subject}</small></td>
+                      <td><span className={`badge ${o.status === 'SENT' ? 'badge-paid' : 'badge-muted'}`}>{o.status}</span></td>
+                      <td>{o.attempt_count}/{o.max_attempts}</td>
+                      <td><small>{o.last_error || '-'}</small></td>
+                      <td>
+                        {o.status !== 'SENT' && (
+                          <button type="button" className="secondary" style={{ width: 'auto', margin: 0, padding: '4px 10px' }} onClick={() => void retryOutbox(o.id)}>
+                            Retry Send
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {jobsData.outbox.length === 0 && <tr><td colSpan={7} className="muted-note">No queued outbox notifications yet.</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -1153,6 +1651,56 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
       )}
 
       {/* SUBSCRIPTION UPDATE MODAL */}
+      {suspendModalBiz && (
+        <div className="modal-backdrop">
+          <form className="modal-card" onSubmit={confirmSuspendBusiness}>
+            <h2>Suspend Business — {suspendModalBiz.name}</h2>
+            <p className="muted-note">
+              Suspending blocks active member logins and mutations for this business while keeping all financial records and historical data intact.
+            </p>
+            <label>
+              Suspension Reason *
+              <input
+                required
+                minLength={3}
+                value={suspendReason}
+                onChange={(e) => setSuspendReason(e.target.value)}
+                placeholder="Reason for administrative suspension"
+              />
+            </label>
+            <div className="row-gap" style={{ marginTop: 12 }}>
+              <button type="submit" className="primary">Confirm Suspension</button>
+              <button type="button" className="secondary" onClick={() => setSuspendModalBiz(null)}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {devGrantModalUser && (
+        <div className="modal-backdrop">
+          <form className="modal-card" onSubmit={confirmDeveloperGrant}>
+            <h2>{devGrantModalUser.is_developer ? 'Revoke' : 'Grant'} Developer Privileges</h2>
+            <p className="muted-note">
+              Target account: <strong>{devGrantModalUser.email}</strong>. This privileged change is permanently recorded in Platform Audit Logs.
+            </p>
+            <label>
+              Authorization Notes *
+              <input
+                required
+                minLength={3}
+                value={devGrantNotes}
+                onChange={(e) => setDevGrantNotes(e.target.value)}
+                placeholder="Authorization justification"
+              />
+            </label>
+            <div className="row-gap" style={{ marginTop: 12 }}>
+              <button type="submit" className="primary">Confirm</button>
+              <button type="button" className="secondary" onClick={() => setDevGrantModalUser(null)}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {editSubRow && (
         <div className="modal-backdrop">
           <form className="modal-card" onSubmit={saveSubscription}>
@@ -1178,10 +1726,52 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
               <label>Trial Ends<input type="date" value={subForm.trial_ends_at} onChange={(e) => setSubForm({ ...subForm, trial_ends_at: e.target.value })} /></label>
               <label>Period Ends<input type="date" value={subForm.current_period_end} onChange={(e) => setSubForm({ ...subForm, current_period_end: e.target.value })} /></label>
             </div>
+            <label>Grace Ends<input type="date" value={subForm.grace_ends_at} onChange={(e) => setSubForm({ ...subForm, grace_ends_at: e.target.value })} /></label>
             <label>Audit Notes<input value={subForm.notes} onChange={(e) => setSubForm({ ...subForm, notes: e.target.value })} placeholder="Reason for subscription update" /></label>
             <div className="row-gap">
               <button type="submit" className="primary">Save Subscription</button>
               <button type="button" className="secondary" onClick={() => setEditSubRow(null)}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* SUBSCRIPTION LIFECYCLE TRANSITION MODAL */}
+      {transitionSubRow && (
+        <div className="modal-backdrop">
+          <form className="modal-card" onSubmit={runLifecycleTransition}>
+            <h2>Lifecycle Action — {transitionSubRow.business_name}</h2>
+            <p className="muted-note">Current: {transitionSubRow.plan_code} · <strong>{transitionSubRow.status}</strong></p>
+            <label>
+              Lifecycle Action
+              <select value={transitionForm.action} onChange={(e) => setTransitionForm({ ...transitionForm, action: e.target.value })}>
+                <option value="start_trial">Start Trial</option>
+                <option value="extend_trial">Extend Trial</option>
+                <option value="activate">Activate Subscription</option>
+                <option value="renew">Renew Billing Period</option>
+                <option value="mark_past_due">Mark Past Due (+ Grace Period)</option>
+                <option value="suspend">Suspend Subscription</option>
+                <option value="reactivate">Reactivate Subscription</option>
+                <option value="cancel">Cancel Subscription</option>
+                <option value="set_legacy_exempt">Mark Legacy Exempt</option>
+              </select>
+            </label>
+            <label>
+              Target Plan
+              <select value={transitionForm.plan_code} onChange={(e) => setTransitionForm({ ...transitionForm, plan_code: e.target.value })}>
+                {subs.plans.map((pl) => <option key={pl.id} value={pl.code}>{pl.code} — {pl.name}</option>)}
+              </select>
+            </label>
+            <div className="item">
+              <label>Trial Days<input type="number" min={1} max={365} value={transitionForm.trial_days} onChange={(e) => setTransitionForm({ ...transitionForm, trial_days: e.target.value })} /></label>
+              <label>Period Days<input type="number" min={1} max={1095} value={transitionForm.period_days} onChange={(e) => setTransitionForm({ ...transitionForm, period_days: e.target.value })} /></label>
+              <label>Grace Days<input type="number" min={1} max={90} value={transitionForm.grace_days} onChange={(e) => setTransitionForm({ ...transitionForm, grace_days: e.target.value })} /></label>
+            </div>
+            <label>Manual Payment / Reference (Optional)<input value={transitionForm.payment_reference} onChange={(e) => setTransitionForm({ ...transitionForm, payment_reference: e.target.value })} placeholder="e.g. NEFT-2026-001 (manual verification only)" /></label>
+            <label>Audit Notes<input value={transitionForm.notes} onChange={(e) => setTransitionForm({ ...transitionForm, notes: e.target.value })} placeholder="Reason for lifecycle transition" /></label>
+            <div className="row-gap">
+              <button type="submit" className="primary">Apply Transition</button>
+              <button type="button" className="secondary" onClick={() => setTransitionSubRow(null)}>Cancel</button>
             </div>
           </form>
         </div>
@@ -1192,15 +1782,41 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
         <div className="modal-backdrop">
           <form className="modal-card" onSubmit={savePlan}>
             <h2>Add / Update Subscription Plan</h2>
-            <label>Plan Code *<input required pattern="[A-Za-z0-9_-]+" value={planForm.code} onChange={(e) => setPlanForm({ ...planForm, code: e.target.value.toUpperCase() })} placeholder="e.g. PRO_ANNUAL" /></label>
-            <label>Plan Name *<input required value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} placeholder="e.g. Pro Business" /></label>
+            <div className="item">
+              <label>Plan Code *<input required pattern="[A-Za-z0-9_-]+" value={planForm.code} onChange={(e) => setPlanForm({ ...planForm, code: e.target.value.toUpperCase() })} placeholder="e.g. PRO_ANNUAL" /></label>
+              <label>Plan Name *<input required value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} placeholder="e.g. Pro Business" /></label>
+            </div>
+            <label>Description<input value={planForm.description} onChange={(e) => setPlanForm({ ...planForm, description: e.target.value })} placeholder="Short plan description" /></label>
             <div className="item">
               <label>Monthly (INR)<input type="number" min={0} value={planForm.price_inr_monthly} onChange={(e) => setPlanForm({ ...planForm, price_inr_monthly: e.target.value })} /></label>
               <label>Yearly (INR)<input type="number" min={0} value={planForm.price_inr_yearly} onChange={(e) => setPlanForm({ ...planForm, price_inr_yearly: e.target.value })} /></label>
             </div>
             <div className="item">
-              <label>Max Users<input type="number" min={1} value={planForm.max_users} onChange={(e) => setPlanForm({ ...planForm, max_users: e.target.value })} placeholder="Blank = unlimited" /></label>
-              <label>Max Invoices/Mo<input type="number" min={1} value={planForm.max_invoices_per_month} onChange={(e) => setPlanForm({ ...planForm, max_invoices_per_month: e.target.value })} placeholder="Blank = unlimited" /></label>
+              <label>Trial Days<input type="number" min={0} max={365} value={planForm.trial_days} onChange={(e) => setPlanForm({ ...planForm, trial_days: e.target.value })} /></label>
+              <label>Grace Days<input type="number" min={0} max={90} value={planForm.grace_period_days} onChange={(e) => setPlanForm({ ...planForm, grace_period_days: e.target.value })} /></label>
+            </div>
+            <div className="item">
+              <label>Max Users<input type="number" min={1} value={planForm.max_users} onChange={(e) => setPlanForm({ ...planForm, max_users: e.target.value })} placeholder="Unlimited" /></label>
+              <label>Max Invoices/Mo<input type="number" min={1} value={planForm.max_invoices_per_month} onChange={(e) => setPlanForm({ ...planForm, max_invoices_per_month: e.target.value })} placeholder="Unlimited" /></label>
+            </div>
+            <div className="item">
+              <label>Max Customers<input type="number" min={1} value={planForm.max_customers} onChange={(e) => setPlanForm({ ...planForm, max_customers: e.target.value })} placeholder="Unlimited" /></label>
+              <label>Max Products<input type="number" min={1} value={planForm.max_products} onChange={(e) => setPlanForm({ ...planForm, max_products: e.target.value })} placeholder="Unlimited" /></label>
+              <label>Max Storage (MB)<input type="number" min={1} value={planForm.max_storage_mb} onChange={(e) => setPlanForm({ ...planForm, max_storage_mb: e.target.value })} placeholder="Unlimited" /></label>
+            </div>
+            <div className="row-gap" style={{ margin: '6px 0 12px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={planForm.feature_backups} onChange={(e) => setPlanForm({ ...planForm, feature_backups: e.target.checked })} />
+                <span>Backups</span>
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={planForm.feature_reports} onChange={(e) => setPlanForm({ ...planForm, feature_reports: e.target.checked })} />
+                <span>Reports</span>
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={planForm.active} onChange={(e) => setPlanForm({ ...planForm, active: e.target.checked })} />
+                <span>Active Plan</span>
+              </label>
             </div>
             <div className="row-gap">
               <button type="submit" className="primary">Save Plan</button>

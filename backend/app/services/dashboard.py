@@ -283,12 +283,14 @@ def get_dashboard_data(
                     "total_invoiced": str(inv_tot),
                     "total_paid": str(pmt_tot),
                     "outstanding_balance": str(out_bal),
-                    "outstanding_balance_num": float(out_bal),
+                    "outstanding_balance_num": out_bal,
                     "outstanding_balance_display": balance_label(out_bal),
                     "last_payment_date": last_pmt.isoformat() if last_pmt else None,
                 }
             )
     outstanding_accounts.sort(key=lambda x: x["outstanding_balance_num"], reverse=True)
+    for acc in outstanding_accounts:
+        acc.pop("outstanding_balance_num", None)
 
     # 4. Recent Transactions (latest 12)
     recent_txns_rows = (
@@ -473,7 +475,7 @@ def get_dashboard_data(
             for cid, (cnt, tot) in inv_agg.items()
             if cid in cust_map
         ],
-        key=lambda x: (x["invoice_count"], float(x["total_billed"])),
+        key=lambda x: (x["invoice_count"], Decimal(x["total_billed"])),
         reverse=True,
     )[:5]
 
@@ -488,7 +490,7 @@ def get_dashboard_data(
             for cid, (cnt, tot) in inv_agg.items()
             if cid in cust_map
         ],
-        key=lambda x: float(x["total_billed"]),
+        key=lambda x: Decimal(x["total_billed"]),
         reverse=True,
     )[:5]
 

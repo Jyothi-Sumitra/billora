@@ -35,6 +35,7 @@ from app.models import (
 )
 from app.services.audit import log_platform_audit
 from app.services.mailer import is_email_configured
+from app.services.subscriptions import VALID_STATUS_TRANSITIONS, get_business_usage
 
 DEFAULT_PLATFORM_CONFIG: dict[str, object] = {
     "registration_enabled": True,
@@ -527,10 +528,16 @@ def list_subscriptions_view(
                 "id": pl.id,
                 "code": pl.code,
                 "name": pl.name,
+                "description": pl.description,
                 "price_inr_monthly": str(pl.price_inr_monthly),
                 "price_inr_yearly": str(pl.price_inr_yearly),
+                "trial_days": pl.trial_days,
+                "grace_period_days": pl.grace_period_days,
                 "max_users": pl.max_users,
                 "max_invoices_per_month": pl.max_invoices_per_month,
+                "max_customers": pl.max_customers,
+                "max_products": pl.max_products,
+                "max_storage_mb": pl.max_storage_mb,
                 "features_json": pl.features_json,
                 "active": pl.active,
             }
@@ -549,6 +556,15 @@ def list_subscriptions_view(
                 "trial_ends_at": sub.trial_ends_at.isoformat() if sub.trial_ends_at else None,
                 "current_period_start": sub.current_period_start.isoformat() if sub.current_period_start else None,
                 "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
+                "grace_ends_at": sub.grace_ends_at.isoformat() if sub.grace_ends_at else None,
+                "usage": get_business_usage(db, b.id),
+                "limits": {
+                    "max_users": pl.max_users,
+                    "max_invoices_per_month": pl.max_invoices_per_month,
+                    "max_customers": pl.max_customers,
+                    "max_products": pl.max_products,
+                    "max_storage_mb": pl.max_storage_mb,
+                },
                 "updated_at": sub.updated_at.isoformat() if sub.updated_at else None,
             }
             for (sub, b, pl) in rows
@@ -586,10 +602,16 @@ def upsert_subscription_plan(
         pl = SubscriptionPlan(code=code, name=data["name"].strip())
         db.add(pl)
     pl.name = data["name"].strip()
+    pl.description = (data.get("description") or "").strip() or None
     pl.price_inr_monthly = Decimal(str(data.get("price_inr_monthly", "0")))
     pl.price_inr_yearly = Decimal(str(data.get("price_inr_yearly", "0")))
+    pl.trial_days = int(data.get("trial_days", 14))
+    pl.grace_period_days = int(data.get("grace_period_days", 7))
     pl.max_users = data.get("max_users")
     pl.max_invoices_per_month = data.get("max_invoices_per_month")
+    pl.max_customers = data.get("max_customers")
+    pl.max_products = data.get("max_products")
+    pl.max_storage_mb = data.get("max_storage_mb")
     pl.features_json = data.get("features_json") or "{}"
     pl.active = bool(data.get("active", True))
     db.commit()
@@ -626,6 +648,10 @@ def update_business_subscription(
     next_status = SubscriptionStatus(data["status"])
 
     sub = db.query(BusinessSubscription).filter_by(business_id=b.id).first()
+    if sub and next_status not in VALID_STATUS_TRANSITIONS.get(sub.status, set()):
+        raise HTTPException(422, f"Invalid subscription transition from {sub.status.value} to {next_status.value}")
+
+    now = _now_naive()
     prev = {"plan_id": sub.plan_id, "status": sub.status.value} if sub else None
     if not sub:
         sub = BusinessSubscription(business_id=b.id, plan_id=pl.id, status=next_status, auto_renew=False)
@@ -635,6 +661,19 @@ def update_business_subscription(
     sub.trial_ends_at = datetime.combine(data["trial_ends_at"], datetime.min.time()) if data.get("trial_ends_at") else None
     sub.current_period_start = datetime.combine(data["current_period_start"], datetime.min.time()) if data.get("current_period_start") else None
     sub.current_period_end = datetime.combine(data["current_period_end"], datetime.min.time()) if data.get("current_period_end") else None
+    sub.grace_ends_at = datetime.combine(data["grace_ends_at"], datetime.min.time()) if data.get("grace_ends_at") else None
+    if next_status == SubscriptionStatus.PAST_DUE and not sub.past_due_since:
+        sub.past_due_since = now
+    elif next_status == SubscriptionStatus.ACTIVE:
+        sub.past_due_since = None
+        sub.suspended_at = None
+        sub.cancelled_at = None
+    elif next_status == SubscriptionStatus.SUSPENDED:
+        sub.suspended_at = now
+    elif next_status == SubscriptionStatus.CANCELLED:
+        sub.cancelled_at = now
+    if data.get("notes"):
+        sub.notes = str(data["notes"]).strip()
     db.flush()
 
     db.add(
@@ -643,7 +682,8 @@ def update_business_subscription(
             plan_id=pl.id,
             event_type=f"STATUS_{next_status.value}",
             effective_from=sub.current_period_start,
-            effective_to=sub.current_period_end or sub.trial_ends_at,
+            effective_to=sub.grace_ends_at or sub.current_period_end or sub.trial_ends_at,
+            payment_reference=str(data["payment_reference"]).strip() if data.get("payment_reference") else None,
             actor_user_id=actor.id,
             notes=(data.get("notes") or f"Assigned {pl.code} ({next_status.value})").strip(),
         )

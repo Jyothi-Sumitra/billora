@@ -84,6 +84,7 @@ from app.pdf.invoice import render_invoice, render_sample_invoice
 from app.pdf.statement import render_statement_csv, render_statement_pdf
 from app.schemas import (
     BackupRequestIn,
+    BackgroundJobScheduleUpdateIn,
     BusinessIn,
     BusinessStatusUpdateIn,
     BusinessSubscriptionUpdateIn,
@@ -121,6 +122,7 @@ from app.schemas import (
     SettingsSecurityIn,
     SettingsTaxIn,
     SubscriptionPlanIn,
+    SubscriptionTransitionIn,
     SupportSessionCreateIn,
     SwitchContextIn,
     ThemePreferenceIn,
@@ -160,6 +162,7 @@ from app.services.google_auth import verify_google_id_token
 from app.services.mailer import (
     is_email_configured,
     log_email_delivery,
+    sanitize_log_text,
     send_account_locked_email,
     send_email_best_effort,
     send_failed_attempts_warning_email,
@@ -184,10 +187,26 @@ from app.services.platform_ops import (
     update_platform_settings,
     upsert_subscription_plan,
 )
+from app.services.subscriptions import (
+    build_subscription_overview,
+    enforce_entitlement,
+    get_business_usage,
+    process_all_subscriptions_lifecycle,
+    transition_business_subscription,
+)
 from app.services.financial_year import available_financial_years, date_to_fy_short
 from app.services.dashboard import get_dashboard_data
 from app.services.gst import money
-from app.services.invoices import cancel_invoice, create_draft, issue
+from app.services.invoices import cancel_invoice, create_draft, issue, update_draft
+from app.services.jobs import (
+    VercelCronDispatcher,
+    execute_job,
+    list_jobs_and_history,
+    retry_failed_job,
+    retry_outbox_item,
+    set_job_paused,
+    update_job_schedule,
+)
 from app.services.ledger import (
     balance_label,
     get_customer_balance,
@@ -368,6 +387,31 @@ def _ensure_postgres_user_columns() -> None:
         "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cust_txn_source_entry') THEN ALTER TABLE customer_transactions DROP CONSTRAINT uq_cust_txn_source_entry; END IF; END $$;",
         "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cust_txn_biz_source_entry') THEN ALTER TABLE customer_transactions ADD CONSTRAINT uq_cust_txn_biz_source_entry UNIQUE (business_id, source_type, source_id, entry_type); END IF; END $$;",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_invite_biz_email_pending ON business_invitations (business_id, lower(email)) WHERE status = 'PENDING';",
+        "CREATE INDEX IF NOT EXISTS ix_invoices_biz_status_created ON invoices (business_id, status, created_at);",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS description TEXT;",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS trial_days INTEGER NOT NULL DEFAULT 14;",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS grace_period_days INTEGER NOT NULL DEFAULT 7;",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS max_customers INTEGER;",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS max_products INTEGER;",
+        "ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS max_storage_mb INTEGER;",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS grace_ends_at TIMESTAMP;",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS past_due_since TIMESTAMP;",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMP;",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS notes TEXT;",
+        """
+        CREATE TABLE IF NOT EXISTS subscription_notifications (
+            id SERIAL PRIMARY KEY,
+            business_id INTEGER NOT NULL REFERENCES businesses(id),
+            notification_type VARCHAR(40) NOT NULL,
+            dedup_key VARCHAR(120) NOT NULL,
+            recipient_email VARCHAR(255) NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT uq_sub_notif_biz_dedup UNIQUE (business_id, dedup_key)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_sub_notif_biz_type ON subscription_notifications (business_id, notification_type);",
     ]
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(780142008)"))
@@ -389,7 +433,7 @@ def _ensure_postgres_v1_backfill() -> None:
         )
         conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
         ver = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-        if ver not in ("0008", "0009"):
+        if ver not in ("0008", "0009", "0010", "0011"):
             conn.execute(
                 text(
                     "INSERT INTO platform_admins (user_id, is_active, mfa_enforced, notes) "
@@ -424,9 +468,9 @@ def _ensure_postgres_v1_backfill() -> None:
                     "FROM businesses b ON CONFLICT (business_id) DO NOTHING"
                 )
             )
-        if ver != "0009":
+        if ver != "0011":
             conn.execute(text("DELETE FROM alembic_version"))
-            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0009')"))
+            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0011')"))
 
 
 def _utc_now_naive() -> datetime:
@@ -492,11 +536,17 @@ def _run_startup_schema_init() -> None:
     with next(get_db()) as app_db, next(get_platform_db()) as plat_db:
         seed_permissions(app_db)
         app_db.commit()
-        for u in app_db.query(User).all():
+        existing_uids = {r[0] for r in plat_db.query(PlatformRegisteredUser.app_user_id).all()}
+        missing_users = app_db.query(User).filter(~User.id.in_(existing_uids)).all() if existing_uids else app_db.query(User).all()
+        for u in missing_users:
             _sync_platform_user(plat_db, u)
-        for b in app_db.query(Business).all():
-            owner = app_db.get(User, b.owner_id)
-            _sync_platform_business(plat_db, b, owner.email if owner else "")
+
+        existing_bids = {r[0] for r in plat_db.query(PlatformRegisteredBusiness.app_business_id).all()}
+        missing_bizs = app_db.query(Business).filter(~Business.id.in_(existing_bids)).all() if existing_bids else app_db.query(Business).all()
+        owner_ids = {b.owner_id for b in missing_bizs}
+        owners_map = {u.id: u.email for u in app_db.query(User).filter(User.id.in_(owner_ids)).all()} if owner_ids else {}
+        for b in missing_bizs:
+            _sync_platform_business(plat_db, b, owners_map.get(b.owner_id, ""))
 
 
 @asynccontextmanager
@@ -535,7 +585,7 @@ def unhandled_exception_handler(request: Request, exc: Exception):
                 plat_db,
                 source="API",
                 error_type=type(exc).__name__,
-                summary=str(exc),
+                summary=sanitize_log_text(str(exc)),
                 path=request.url.path,
                 status_code=500,
             )
@@ -1501,6 +1551,158 @@ def developer_update_subscription(
     )
 
 
+@app.post("/api/developer/businesses/{business_id}/subscription/transition")
+def developer_transition_subscription(
+    business_id: int,
+    data: SubscriptionTransitionIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return transition_business_subscription(
+        db=db,
+        platform_db=platform_db,
+        actor=actor,
+        business_id=business_id,
+        action=data.action,
+        plan_code=data.plan_code,
+        trial_days=data.trial_days,
+        period_days=data.period_days,
+        grace_days=data.grace_days,
+        notes=data.notes,
+        payment_reference=data.payment_reference,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.post("/api/developer/subscriptions/process-lifecycle")
+def developer_process_subscriptions_lifecycle(
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return process_all_subscriptions_lifecycle(db, platform_db, actor)
+
+
+@app.get("/api/developer/businesses/{business_id}/usage")
+def developer_business_usage(
+    business_id: int,
+    _: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    b = db.get(Business, business_id)
+    if not b:
+        raise HTTPException(404, "Business not found")
+    return build_subscription_overview(db, platform_db, b)
+
+
+@app.get("/api/developer/jobs")
+def developer_list_jobs(
+    job_key: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return list_jobs_and_history(platform_db, job_key=job_key, page=page, page_size=page_size)
+
+
+@app.post("/api/developer/jobs/{job_key}/run")
+def developer_run_job(
+    job_key: str,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return execute_job(
+        db=db,
+        platform_db=platform_db,
+        job_key=job_key,
+        trigger_source="MANUAL",
+        actor=actor,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.post("/api/developer/jobs/{job_key}/retry")
+def developer_retry_job(
+    job_key: str,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return retry_failed_job(
+        db=db,
+        platform_db=platform_db,
+        job_key=job_key,
+        actor=actor,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.post("/api/developer/jobs/{job_key}/pause")
+def developer_pause_job(
+    job_key: str,
+    request: Request,
+    actor: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return set_job_paused(platform_db, job_key, True, actor, ip_address=request.client.host if request.client else None)
+
+
+@app.post("/api/developer/jobs/{job_key}/resume")
+def developer_resume_job(
+    job_key: str,
+    request: Request,
+    actor: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return set_job_paused(platform_db, job_key, False, actor, ip_address=request.client.host if request.client else None)
+
+
+@app.put("/api/developer/jobs/{job_key}/schedule")
+def developer_update_job_schedule(
+    job_key: str,
+    data: BackgroundJobScheduleUpdateIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return update_job_schedule(
+        platform_db,
+        job_key,
+        data.model_dump(exclude_none=True),
+        actor,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@app.post("/api/developer/notifications/outbox/{outbox_id}/retry")
+def developer_retry_outbox_item(
+    outbox_id: int,
+    request: Request,
+    actor: User = Depends(current_developer),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return retry_outbox_item(platform_db, outbox_id, actor, ip_address=request.client.host if request.client else None)
+
+
+@app.api_route("/api/cron/run", methods=["GET", "POST"])
+def cron_run_jobs(
+    request: Request,
+    job_key: str | None = None,
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    dispatcher = VercelCronDispatcher()
+    dispatcher.verify_request(request.headers.get("authorization"))
+    return dispatcher.dispatch(db, platform_db, job_key=job_key)
+
+
 @app.get("/api/developer/system-health")
 def developer_system_health(
     _: User = Depends(current_developer),
@@ -1882,6 +2084,7 @@ def create_user(
         raise HTTPException(403, "Cannot create another Developer account")
     if ctx.membership and ctx.membership.role == MembershipRole.ADMIN and data.role != UserRole.ACCOUNTANT:
         raise HTTPException(403, "Business Owner (Admin) can only create Accountant (Manager) accounts")
+    enforce_entitlement(db, platform_db, b, "users", increment=1)
     email = data.email.strip().lower()
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(409, "Email already registered")
@@ -1955,6 +2158,8 @@ def update_user(
     if data.active is not None:
         next_status = MembershipStatus.ACTIVE if data.active else MembershipStatus.DEACTIVATED
         if membership and membership.status != next_status:
+            if data.active:
+                enforce_entitlement(db, platform_db, b, "users", increment=1)
             membership.status = next_status
             membership.deactivated_at = None if data.active else now
             invalidate_membership = True
@@ -2043,6 +2248,7 @@ def team_create_invitation(
     platform_db: Session = Depends(get_platform_db),
 ):
     client_ip = request.client.host if request.client else None
+    enforce_entitlement(db, platform_db, ctx.business, "users", increment=1)
     return create_accountant_invitation(
         db=db,
         platform_db=platform_db,
@@ -2136,6 +2342,7 @@ def team_reactivate_member(
     db: Session = Depends(get_db),
     platform_db: Session = Depends(get_platform_db),
 ):
+    enforce_entitlement(db, platform_db, ctx.business, "users", increment=1)
     return update_member_status(
         db=db,
         platform_db=platform_db,
@@ -2238,6 +2445,15 @@ def dashboard(
     )
 
 
+@app.get("/api/subscription/me")
+def get_my_subscription(
+    ctx: TenantContext = Depends(RequirePermission("dashboard.read")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return build_subscription_overview(db, platform_db, ctx.business)
+
+
 @app.get("/api/financial-years")
 def list_financial_years(
     ctx: TenantContext = Depends(RequirePermission("invoices.read")),
@@ -2294,6 +2510,7 @@ async def upload_template(
     file: UploadFile = File(...),
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
@@ -2302,6 +2519,9 @@ async def upload_template(
     content = await file.read()
     if not content.startswith(b"%PDF") or len(content) > 15 * 1024 * 1024:
         raise HTTPException(422, "Template must be a valid PDF smaller than 15 MB")
+    existing = db.get(InvoiceTemplate, b.id)
+    prev_len = len(existing.template_bytes or b"") if existing else 0
+    enforce_entitlement(db, platform_db, b, "storage", increment=0, extra_bytes=max(0, len(content) - prev_len))
     storage_ref = f"db://business-{b.id}/{uuid4()}.pdf"
     try:
         directory = Path("uploads") / f"business-{b.id}"
@@ -2311,7 +2531,6 @@ async def upload_template(
         storage_ref = str(path)
     except OSError:
         pass
-    existing = db.get(InvoiceTemplate, b.id)
     if existing:
         existing.original_filename = file.filename or "invoice-template.pdf"
         existing.storage_path = storage_ref
@@ -2359,7 +2578,9 @@ def add_product(
     data: ProductIn,
     ctx: TenantContext = Depends(RequirePermission("products.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
+    enforce_entitlement(db, platform_db, ctx.business, "products", increment=1)
     p = Product(business_id=ctx.business.id, **data.model_dump())
     db.add(p)
     db.commit()
@@ -2439,8 +2660,10 @@ def add_customer(
     data: CustomerIn,
     ctx: TenantContext = Depends(RequirePermission("customers.create")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     b = ctx.business
+    enforce_entitlement(db, platform_db, b, "customers", increment=1)
     payload = data.model_dump()
     if not (payload.get("area") or "").strip():
         payload["area"] = _infer_area_from_address(payload.get("billing_address"), payload.get("state"))
@@ -2702,8 +2925,22 @@ def create_invoice(
     data: InvoiceIn,
     ctx: TenantContext = Depends(RequirePermission("invoices.create")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
+    enforce_entitlement(db, platform_db, ctx.business, "invoices", increment=1)
     return {"id": create_draft(db, ctx.business, data, user=ctx.user).id}
+
+
+@app.put("/api/invoices/{invoice_id}")
+def edit_invoice_draft(
+    invoice_id: int,
+    data: InvoiceIn,
+    ctx: TenantContext = Depends(RequirePermission("invoices.create")),
+    db: Session = Depends(get_db),
+):
+    inv = update_draft(db, ctx.business, invoice_id, data, user=ctx.user)
+    log_audit(db, ctx.business.id, ctx.user, "INVOICE_DRAFT_UPDATED", "INVOICE", inv.id, f"Updated draft invoice #{inv.id}", commit=True)
+    return {"id": inv.id, "status": inv.status, "grand_total": str(inv.grand_total)}
 
 
 @app.post("/api/invoices/{invoice_id}/issue")
@@ -2856,6 +3093,9 @@ def invoice_detail(
         "status": inv.status,
         "customer_id": inv.customer_id,
         "place_of_supply": inv.place_of_supply,
+        "dc_number": inv.dc_number,
+        "transport": inv.transport,
+        "vehicle_number": inv.vehicle_number,
         "taxable_total": str(inv.taxable_total),
         "cgst_total": str(inv.cgst_total),
         "sgst_total": str(inv.sgst_total),
@@ -2867,6 +3107,8 @@ def invoice_detail(
                 "position": it.position,
                 "description": it.description,
                 "hsn_code": it.hsn_code,
+                "unit": it.unit,
+                "product_snapshot": it.product_snapshot,
                 "quantity": str(it.quantity),
                 "rate": str(it.rate),
                 "gst_rate": str(it.gst_rate),
@@ -3269,6 +3511,7 @@ async def upload_logo(
     file: UploadFile = File(...),
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
@@ -3278,6 +3521,8 @@ async def upload_logo(
     content = await file.read()
     if len(content) == 0 or len(content) > 2 * 1024 * 1024:
         raise HTTPException(422, "Logo must be smaller than 2 MB")
+    prev_len = len(b.logo_bytes or b"")
+    enforce_entitlement(db, platform_db, b, "storage", increment=0, extra_bytes=max(0, len(content) - prev_len))
     b.logo_bytes = content
     b.logo_mime = file.content_type
     b.logo_path = f"db://logo-{b.id}"
@@ -3314,6 +3559,7 @@ async def upload_signature(
     file: UploadFile = File(...),
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
@@ -3323,6 +3569,8 @@ async def upload_signature(
     content = await file.read()
     if len(content) == 0 or len(content) > 2 * 1024 * 1024:
         raise HTTPException(422, "Signature must be smaller than 2 MB")
+    prev_len = len(b.signature_bytes or b"")
+    enforce_entitlement(db, platform_db, b, "storage", increment=0, extra_bytes=max(0, len(content) - prev_len))
     b.signature_bytes = content
     b.signature_mime = file.content_type
     log_audit(db, b.id, actor, "SIGNATURE_UPLOADED", "BUSINESS", b.id, f"Uploaded authorized signature ({file.filename})")
@@ -3526,9 +3774,11 @@ def create_data_backup(
     data: BackupRequestIn,
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
+    enforce_entitlement(db, platform_db, b, "storage", increment=0, extra_bytes=0, feature_key="backups")
     filename, content, encrypted, checksum = export_business_backup(db, b, passphrase=data.passphrase, label="Manual Backup", user_id=actor.id)
     log_audit(db, b.id, actor, "DATA_BACKUP_CREATED", "BACKUP", b.id, f"Created & downloaded {'encrypted ' if encrypted else ''}backup ({checksum[:12]})", commit=True)
     return Response(
@@ -3619,15 +3869,24 @@ async def import_customers_endpoint(
     file: UploadFile = File(...),
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
+    enforce_entitlement(db, platform_db, b, "customers", increment=0)
     raw = await file.read()
     try:
         text_data = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(422, "CSV must be UTF-8 encoded")
-    res = import_customers_csv(db, b.id, text_data)
+    res = import_customers_csv(db, b.id, text_data, commit=False)
+    if res["created"] > 0:
+        try:
+            enforce_entitlement(db, platform_db, b, "customers", increment=0)
+        except HTTPException:
+            db.rollback()
+            raise
+    db.commit()
     log_audit(db, b.id, actor, "DATA_IMPORTED", "CUSTOMER", None, f"Imported customers CSV: {res['created']} created, {res['skipped']} skipped", commit=True)
     return res
 
@@ -3637,15 +3896,24 @@ async def import_products_endpoint(
     file: UploadFile = File(...),
     ctx: TenantContext = Depends(RequirePermission("settings.manage")),
     db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
 ):
     actor = ctx.user
     b = ctx.business
+    enforce_entitlement(db, platform_db, b, "products", increment=0)
     raw = await file.read()
     try:
         text_data = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(422, "CSV must be UTF-8 encoded")
-    res = import_products_csv(db, b.id, text_data)
+    res = import_products_csv(db, b.id, text_data, commit=False)
+    if res["created"] > 0:
+        try:
+            enforce_entitlement(db, platform_db, b, "products", increment=0)
+        except HTTPException:
+            db.rollback()
+            raise
+    db.commit()
     log_audit(db, b.id, actor, "DATA_IMPORTED", "PRODUCT", None, f"Imported products CSV: {res['created']} created, {res['skipped']} skipped", commit=True)
     return res
 

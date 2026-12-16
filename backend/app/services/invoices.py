@@ -1,6 +1,9 @@
+from collections import defaultdict
+from contextlib import nullcontext
 import json
 from datetime import datetime, timezone
 from decimal import Decimal
+import threading
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -26,37 +29,37 @@ from app.services.ledger import record_adjustment
 from app.services.vouchers import allocate_invoice_voucher
 
 
+_SQLITE_ISSUE_LOCKS: dict[int, threading.RLock] = defaultdict(threading.RLock)
+
+
 def _snapshot(obj, fields):
     return json.dumps({f: str(getattr(obj, f)) if getattr(obj, f) is not None else None for f in fields})
 
 
-def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | None = None) -> Invoice:
-    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id, active=True).first()
-    if not customer:
-        raise HTTPException(404, "Customer not found or inactive")
-    invoice = Invoice(
-        business_id=business.id,
-        customer_id=customer.id,
-        issue_date=data.issue_date or datetime.now().date(),
-        status=InvoiceStatus.DRAFT,
-        customer_snapshot=_snapshot(customer, ["company_name", "billing_address", "gstin", "state", "state_code", "phone", "email"]),
-        business_snapshot=_snapshot(business, ["name", "gstin", "address", "state", "state_code", "phone", "email"]),
-        place_of_supply=data.place_of_supply or customer.state,
-        dc_number=data.dc_number,
-        dc_date=data.dc_date,
-        lr_number=data.lr_number,
-        transport=data.transport,
-        vehicle_number=data.vehicle_number,
-        delivery_place=data.delivery_place,
-        taxable_total=Decimal("0"),
-        cgst_total=Decimal("0"),
-        sgst_total=Decimal("0"),
-        igst_total=Decimal("0"),
-        grand_total=Decimal("0"),
-        created_by=user.id if user else None,
+def _apply_invoice_payload(db: Session, business: Business, customer: Customer, invoice: Invoice, data: InvoiceIn) -> None:
+    invoice.customer_id = customer.id
+    invoice.issue_date = data.issue_date or datetime.now().date()
+    invoice.customer_snapshot = _snapshot(
+        customer,
+        ["company_name", "billing_address", "gstin", "state", "state_code", "phone", "email"],
     )
-    db.add(invoice)
-    db.flush()
+    invoice.business_snapshot = _snapshot(
+        business,
+        ["name", "gstin", "address", "state", "state_code", "phone", "email"],
+    )
+    invoice.place_of_supply = data.place_of_supply or customer.state
+    invoice.dc_number = data.dc_number
+    invoice.dc_date = data.dc_date
+    invoice.lr_number = data.lr_number
+    invoice.transport = data.transport
+    invoice.vehicle_number = data.vehicle_number
+    invoice.delivery_place = data.delivery_place
+    invoice.taxable_total = Decimal("0.00")
+    invoice.cgst_total = Decimal("0.00")
+    invoice.sgst_total = Decimal("0.00")
+    invoice.igst_total = Decimal("0.00")
+    invoice.grand_total = Decimal("0.00")
+
     intra = business.state_code == customer.state_code
     for pos, row in enumerate(data.items, 1):
         product = db.query(Product).filter_by(id=row.product_id, business_id=business.id, active=True).first() if row.product_id else None
@@ -97,6 +100,41 @@ def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | 
         invoice.igst_total += tax.igst
     invoice.grand_total = money(invoice.taxable_total + invoice.cgst_total + invoice.sgst_total + invoice.igst_total)
     invoice.amount_words = amount_in_words(invoice.grand_total)
+
+
+def create_draft(db: Session, business: Business, data: InvoiceIn, user: User | None = None) -> Invoice:
+    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id, active=True).first()
+    if not customer:
+        raise HTTPException(404, "Customer not found or inactive")
+    invoice = Invoice(
+        business_id=business.id,
+        customer_id=customer.id,
+        status=InvoiceStatus.DRAFT,
+        customer_snapshot="{}",
+        business_snapshot="{}",
+        place_of_supply=data.place_of_supply or customer.state,
+        created_by=user.id if user else None,
+    )
+    db.add(invoice)
+    db.flush()
+    _apply_invoice_payload(db, business, customer, invoice, data)
+    db.commit()
+    db.refresh(invoice)
+    return invoice
+
+
+def update_draft(db: Session, business: Business, invoice_id: int, data: InvoiceIn, user: User | None = None) -> Invoice:
+    invoice = db.query(Invoice).filter_by(id=invoice_id, business_id=business.id).with_for_update().first()
+    if not invoice:
+        raise HTTPException(404, "Invoice not found")
+    if invoice.status != InvoiceStatus.DRAFT:
+        raise HTTPException(409, "Only draft invoices can be edited; issued invoices are immutable.")
+    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id, active=True).first()
+    if not customer:
+        raise HTTPException(404, "Customer not found or inactive")
+    db.query(InvoiceItem).filter_by(invoice_id=invoice.id, business_id=business.id).delete(synchronize_session=False)
+    db.flush()
+    _apply_invoice_payload(db, business, customer, invoice, data)
     db.commit()
     db.refresh(invoice)
     return invoice
@@ -112,6 +150,13 @@ def _invoice_narration(invoice: Invoice) -> str:
 
 
 def issue(db: Session, business: Business, invoice_id: int, user: User | None = None) -> Invoice:
+    is_sqlite = db.get_bind().dialect.name == "sqlite"
+    guard = _SQLITE_ISSUE_LOCKS[business.id] if is_sqlite else nullcontext()
+    with guard:
+        return _issue_locked(db, business, invoice_id, user)
+
+
+def _issue_locked(db: Session, business: Business, invoice_id: int, user: User | None = None) -> Invoice:
     invoice = db.query(Invoice).filter_by(id=invoice_id, business_id=business.id).with_for_update().first()
     if not invoice:
         raise HTTPException(404, "Invoice not found")

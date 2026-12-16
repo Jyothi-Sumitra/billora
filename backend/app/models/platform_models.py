@@ -186,3 +186,75 @@ class PlatformErrorEvent(PlatformBase):
     error_type: Mapped[str] = mapped_column(String(100), default="Exception")
     summary: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class BackgroundJobDefinition(PlatformBase):
+    """Persistent scheduled background job state & concurrency lease."""
+
+    __tablename__ = "background_jobs"
+    __table_args__ = {"schema": "platform"}
+
+    job_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    job_type: Mapped[str] = mapped_column(String(60), index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    cron_expression: Mapped[str] = mapped_column(String(60), default="*/15 * * * *")
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
+    timezone: Mapped[str] = mapped_column(String(60), default="Asia/Kolkata")
+    is_paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    last_status: Mapped[str] = mapped_column(String(30), default="IDLE")
+    last_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    lock_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lock_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class BackgroundJobExecution(PlatformBase):
+    """Immutable audit & execution history for scheduled/manual/retry job runs."""
+
+    __tablename__ = "background_job_executions"
+    __table_args__ = {"schema": "platform"}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_key: Mapped[str] = mapped_column(String(80), index=True)
+    trigger_source: Mapped[str] = mapped_column(String(30), default="CRON")
+    triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="RUNNING", index=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3)
+    started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class NotificationOutbox(PlatformBase):
+    """Deduplicated notification outbox with transient retry scheduling (no secret/OTP/token payloads)."""
+
+    __tablename__ = "notification_outbox"
+    __table_args__ = {"schema": "platform"}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    notification_type: Mapped[str] = mapped_column(String(50), index=True)
+    dedup_key: Mapped[str] = mapped_column(String(180), unique=True, index=True)
+    recipient_email: Mapped[str] = mapped_column(String(255), index=True)
+    subject: Mapped[str] = mapped_column(String(255))
+    body_text: Mapped[str] = mapped_column(Text)
+    body_html: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default="PENDING", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=4)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

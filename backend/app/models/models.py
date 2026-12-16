@@ -290,6 +290,7 @@ class Invoice(Base):
         UniqueConstraint("business_id", "number", name="uq_invoice_business_number"),
         Index("ix_invoices_business_status", "business_id", "status"),
         Index("ix_invoices_business_fy_date", "business_id", "financial_year", "issue_date"),
+        Index("ix_invoices_biz_status_created", "business_id", "status", "created_at"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
@@ -730,23 +731,29 @@ class SupportAccessSession(Base):
 
 
 class SubscriptionPlan(Base):
-    """SaaS subscription plan catalog (no payment gateway required in V1)."""
+    """SaaS subscription plan catalog & configurable entitlements (no payment gateway required)."""
 
     __tablename__ = "subscription_plans"
     id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     price_inr_monthly: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
     price_inr_yearly: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    trial_days: Mapped[int] = mapped_column(Integer, default=14)
+    grace_period_days: Mapped[int] = mapped_column(Integer, default=7)
     max_users: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_invoices_per_month: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_customers: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_products: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_storage_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
     features_json: Mapped[str] = mapped_column(Text, default="{}")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class BusinessSubscription(Base):
-    """Active/trial/exempt subscription assignment per business."""
+    """Active/trial/grace/legacy-exempt subscription assignment per business."""
 
     __tablename__ = "business_subscriptions"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -756,9 +763,31 @@ class BusinessSubscription(Base):
     trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     current_period_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     current_period_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    grace_ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    past_due_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class SubscriptionNotificationLog(Base):
+    """Deduplicated subscription & entitlement warning email log per business."""
+
+    __tablename__ = "subscription_notifications"
+    __table_args__ = (
+        UniqueConstraint("business_id", "dedup_key", name="uq_sub_notif_biz_dedup"),
+        Index("ix_sub_notif_biz_type", "business_id", "notification_type"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    notification_type: Mapped[str] = mapped_column(String(40), index=True)
+    dedup_key: Mapped[str] = mapped_column(String(120))
+    recipient_email: Mapped[str] = mapped_column(String(255))
+    summary: Mapped[str] = mapped_column(Text)
+    sent_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class SubscriptionHistory(Base):

@@ -34,7 +34,7 @@ export function CustomerAccountsPage({
 
   const [area, setArea] = useState('ALL');
   const [customerSearch, setCustomerSearch] = useState('');
-  const [customerId, setCustomerId] = useState<string>(searchParams.get('customerId') || '');
+  const [customerId, setCustomerId] = useState<string>(searchParams.get('customerId') || searchParams.get('customer_id') || '');
   const [fyMode, setFyMode] = useState<string>(searchParams.get('fy') || initFy.short);
   const [fromDate, setFromDate] = useState<string>(initFy.start);
   const [toDate, setToDate] = useState<string>(initFy.end);

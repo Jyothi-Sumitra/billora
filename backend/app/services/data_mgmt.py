@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from fastapi import HTTPException
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from app.models import (
     Business,
     BusinessBackup,
@@ -334,7 +334,7 @@ def list_business_backups(db: Session, business_id: int) -> list[dict]:
 
 
 def verify_invoice_and_data_integrity(db: Session, business_id: int) -> dict:
-    invs = db.query(Invoice).filter_by(business_id=business_id).all()
+    invs = db.query(Invoice).options(joinedload(Invoice.items)).filter_by(business_id=business_id).all()
     issued_invs = [x for x in invs if x.status == InvoiceStatus.ISSUED]
     missing_snapshots = 0
     missing_items = 0
@@ -576,7 +576,7 @@ def export_payments_csv(db: Session, business_id: int) -> str:
     return buf.getvalue()
 
 
-def import_customers_csv(db: Session, business_id: int, csv_text: str) -> dict:
+def import_customers_csv(db: Session, business_id: int, csv_text: str, commit: bool = True) -> dict:
     reader = csv.DictReader(StringIO(csv_text))
     if not reader.fieldnames:
         raise HTTPException(422, "Empty CSV file")
@@ -615,11 +615,14 @@ def import_customers_csv(db: Session, business_id: int, csv_text: str) -> dict:
         )
         existing_names.add(name.lower())
         created += 1
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"created": created, "skipped": skipped, "errors": errors}
 
 
-def import_products_csv(db: Session, business_id: int, csv_text: str) -> dict:
+def import_products_csv(db: Session, business_id: int, csv_text: str, commit: bool = True) -> dict:
     reader = csv.DictReader(StringIO(csv_text))
     if not reader.fieldnames:
         raise HTTPException(422, "Empty CSV file")
@@ -664,5 +667,8 @@ def import_products_csv(db: Session, business_id: int, csv_text: str) -> dict:
         )
         existing_names.add(name.lower())
         created += 1
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"created": created, "skipped": skipped, "errors": errors}

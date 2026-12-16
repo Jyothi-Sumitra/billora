@@ -30,9 +30,17 @@ The API is served at `http://localhost:8000`, with API docs at `/docs`; the clie
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL SQLAlchemy URL |
+| `DATABASE_URL_POOLED` | Pooled Postgres URL used when `VERCEL=1` |
+| `PLATFORM_DATABASE_URL` | Optional separate Developer/Platform PostgreSQL DB (defaults to `platform` schema) |
 | `SECRET_KEY` | JWT signing secret (required outside development) |
+| `CRON_SECRET` | Bearer secret protecting `GET/POST /api/cron/run` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime |
 | `CORS_ORIGINS` | Comma-separated trusted frontend origins |
+| `FRONTEND_URL` | Canonical frontend URL used in email links |
+| `DEVELOPER_EMAILS` | Comma-separated bootstrap Developer emails |
+| `GOOGLE_CLIENT_ID` | Google OAuth Client ID for Google Sign-In |
+| `RESEND_API_KEY` | Resend transactional email API key |
+| `EMAIL_FROM` | Verified sender email address |
 
 ## PDF reference
 
@@ -52,5 +60,7 @@ The `/settings` module organizes business configuration across 12 categories:
 - Appearance & Preferences (light/dark theme, accent color, table density, default landing page)
 - Security (password rotation, session versioning, logout all devices, PostgreSQL login history)
 - Data Management (SHA-256 verified or passphrase-encrypted Fernet JSON backups, safe master-data restore, CSV exports, duplicate-safe customer/product CSV imports)
-- Audit Logs (append-only `audit_logs` table per business)
-- About & Support (Solution Ultimate version, release notes, support contacts)
+- **Audit Logs:** append-only `audit_logs` per business plus `platform.platform_audit_logs` for Developer operations.
+- **Background Jobs & Automation (Phase 7):** Serverless-safe DB-backed scheduler, execution history, concurrency leases, notification outbox with exponential retries, and Developer Console job monitoring. See [docs/OPERATIONS_AND_JOBS.md](docs/OPERATIONS_AND_JOBS.md) for scheduler setup, env vars, recovery runbooks, and Phase 7 APIs.
+- **Release Readiness & Runbooks (Phase 8):** Pre-release environment, migration, backup, cron, OAuth, smoke test, and rollback checklist in [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
+- **About & Support:** application metadata and support contacts.
