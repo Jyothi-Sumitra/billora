@@ -56,6 +56,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [providers, setProviders] = useState<{ email_configured: boolean; google_enabled: boolean } | null>(null);
   const [supportModalBiz, setSupportModalBiz] = useState<{ id: number; name: string } | null>(null);
   const [supportReason, setSupportReason] = useState('');
+  const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
@@ -72,6 +73,8 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
       setErr('');
     } catch (e) {
       setErr((e as Error).message);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -149,6 +152,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
 
       {msg && <p className="notice">{msg}</p>}
       {err && <p className="error">{err}</p>}
+      {loading && <div className="card" style={{ marginBottom: 18 }}><p style={{ margin: 0 }}>Loading Developer Console...</p></div>}
 
       <div className="summary-strip" style={{ marginBottom: 18 }}>
         <div className="summary-box">

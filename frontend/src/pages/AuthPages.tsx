@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { API, api, clearDevBusinessContext } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
@@ -366,7 +366,7 @@ export function RegisterPage() {
 
 export function OnboardingPage() {
   const nav = useNavigate();
-  const { refreshAuth } = useAuth();
+  const { user, loading: authLoading, refreshAuth } = useAuth();
   const [form, setForm] = useState({
     name: '',
     gstin: '',
@@ -383,6 +383,22 @@ export function OnboardingPage() {
   const [busy, setBusy] = useState(false);
 
   const set = (k: keyof typeof form, v: string) => setForm((prev) => ({ ...prev, [k]: v }));
+
+  if (!localStorage.getItem('token')) {
+    return <Navigate to="/login" replace />;
+  }
+  if (authLoading) {
+    return (
+      <div className="auth">
+        <div className="card" style={{ width: 'min(420px, 92vw)', padding: 30 }}>
+          <p>Verifying session...</p>
+        </div>
+      </div>
+    );
+  }
+  if (user && user.memberships.length > 0 && !user.is_developer) {
+    return <Navigate to="/dashboard" replace />;
+  }
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

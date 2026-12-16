@@ -62,10 +62,10 @@ const CATEGORIES: CategoryDef[] = [
     badge: (b) => `${b.invoice.voucher_prefix} · #${b.invoice.next_invoice_number}`,
   },
   {
-    id: 'managers',
-    title: 'Team Members & Invitations',
+    id: 'team',
+    title: 'Team Members',
     description: 'Invite Accountants via verified email links, revoke pending invites, and manage team access.',
-    keywords: 'team manager accountant user login role permissions access invite revoke',
+    keywords: 'team members manager accountant user login role permissions access invite revoke',
     icon: Users,
     badge: (b) => `${b.summary.user_count} Users`,
   },
@@ -188,7 +188,8 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
     nav(targetPath);
   };
 
-  const activeCategory = useMemo(() => CATEGORIES.find((c) => c.id === category) || null, [category]);
+  const resolvedCategoryId = category === 'managers' ? 'team' : category;
+  const activeCategory = useMemo(() => CATEGORIES.find((c) => c.id === resolvedCategoryId) || null, [resolvedCategoryId]);
 
   const filteredCats = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -226,7 +227,7 @@ export function SettingsPage({ Shell }: { Shell: React.ComponentType<{ children:
         return <ProfileSettingsSection bundle={bundle} onSaved={loadAll} onDirtyChange={setDirty} />;
       case 'invoice':
         return <InvoiceSettingsSection bundle={bundle} fys={fys} series={series} onSaved={loadAll} onDirtyChange={setDirty} />;
-      case 'managers':
+      case 'team':
         return <TeamSettingsSection onSaved={loadAll} />;
       case 'reports':
         return <CustomerAccountsPage Shell={PassthroughShell} defaultTab="outstanding" />;

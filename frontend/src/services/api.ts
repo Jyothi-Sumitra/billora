@@ -39,6 +39,7 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
     },
   });
   if (res.status === 401) {
+    if (path === '/api/auth/me') clearAuthStorage();
     handleUnauthorizedIfProtected();
     const err = await res.json().catch(() => ({ detail: 'Your session expired. Please sign in again.' }));
     throw new Error(typeof err.detail === 'string' ? err.detail : 'Your session expired. Please sign in again.');

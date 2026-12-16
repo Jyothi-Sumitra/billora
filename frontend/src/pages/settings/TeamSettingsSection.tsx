@@ -41,6 +41,7 @@ export function TeamSettingsSection({ onSaved }: { onSaved?: () => Promise<void>
   const [invitations, setInvitations] = useState<InvitationItem[]>([]);
   const [members, setMembers] = useState<TeamMemberItem[]>([]);
   const [activity, setActivity] = useState<MemberActivityPayload | null>(null);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -53,8 +54,11 @@ export function TeamSettingsSection({ onSaved }: { onSaved?: () => Promise<void>
       ]);
       setInvitations(invList);
       setMembers(memList);
+      setErr('');
     } catch (e) {
       setErr((e as Error).message);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -202,7 +206,16 @@ export function TeamSettingsSection({ onSaved }: { onSaved?: () => Promise<void>
               </tr>
             </thead>
             <tbody>
-              {members.map((m) => (
+              {loading ? (
+                <tr>
+                  <td colSpan={6} className="muted-note">Loading team members...</td>
+                </tr>
+              ) : members.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="muted-note">No team members found yet.</td>
+                </tr>
+              ) : (
+                members.map((m) => (
                 <tr key={m.membership_id}>
                   <td><strong>{m.full_name}</strong></td>
                   <td>{m.email}</td>
@@ -239,7 +252,8 @@ export function TeamSettingsSection({ onSaved }: { onSaved?: () => Promise<void>
                     </div>
                   </td>
                 </tr>
-              ))}
+                ))
+              )}
             </tbody>
           </table>
         </div>

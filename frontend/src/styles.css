@@ -501,7 +501,8 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 
 @media (max-width: 720px) {
-  aside { width: 100%; height: auto; flex-direction: row; overflow: auto; padding: 12px; }
+  aside { width: 100%; height: auto; flex-direction: row; overflow: auto; padding: 12px; align-items: center; }
+  aside a, aside button { white-space: nowrap; flex-shrink: 0; }
   .brand { margin: 0 10px 0 0; font-size: 18px; white-space: nowrap; }
   .app { display: block; }
   main { width: 100%; padding: 20px 14px; }

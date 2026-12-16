@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
@@ -18,19 +18,29 @@ import { useAuth } from '../context/AuthContext';
 function WorkspaceSwitcher({ compact = false }: { compact?: boolean }) {
   const nav = useNavigate();
   const { user, switchContext } = useAuth();
+  const [switching, setSwitching] = useState(false);
+  const [switchErr, setSwitchErr] = useState('');
   if (!user) return null;
   const hasMultiple = user.memberships.length > 1 || (user.is_developer && user.memberships.length > 0);
   if (!hasMultiple) return null;
 
   const currentVal = user.context_type === 'DEVELOPER' ? 'DEV' : `BIZ:${user.active_business_id ?? ''}`;
   const onChange = async (val: string) => {
-    if (val === 'DEV') {
-      await switchContext('DEVELOPER');
-      nav('/dev');
-    } else if (val.startsWith('BIZ:')) {
-      const id = Number(val.slice(4));
-      await switchContext('BUSINESS', id);
-      nav('/dashboard');
+    setSwitchErr('');
+    setSwitching(true);
+    try {
+      if (val === 'DEV') {
+        await switchContext('DEVELOPER');
+        nav('/dev');
+      } else if (val.startsWith('BIZ:')) {
+        const id = Number(val.slice(4));
+        await switchContext('BUSINESS', id);
+        nav('/dashboard');
+      }
+    } catch (e) {
+      setSwitchErr((e as Error).message);
+    } finally {
+      setSwitching(false);
     }
   };
 
@@ -38,6 +48,7 @@ function WorkspaceSwitcher({ compact = false }: { compact?: boolean }) {
     <div style={{ marginBottom: compact ? 8 : 12 }}>
       <select
         aria-label="Switch workspace"
+        disabled={switching}
         value={currentVal}
         onChange={(e) => void onChange(e.target.value)}
         style={{ margin: 0, fontSize: 12, padding: '6px 8px' }}
@@ -49,6 +60,9 @@ function WorkspaceSwitcher({ compact = false }: { compact?: boolean }) {
           </option>
         ))}
       </select>
+      {switchErr && (
+        <div style={{ marginTop: 4, fontSize: 11, color: '#fecaca' }}>{switchErr}</div>
+      )}
     </div>
   );
 }
