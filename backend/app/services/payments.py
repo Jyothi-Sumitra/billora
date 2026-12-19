@@ -135,7 +135,7 @@ def _resolve_allocations_and_classify(
     inv_map = {row["id"]: row for row in outstanding_invs}
 
     resolved_allocations: list[tuple[Invoice, Decimal]] = []
-    if allocations_in is not None:
+    if allocations_in:
         total_req = Decimal("0.00")
         seen_ids: set[int] = set()
         for item in allocations_in:

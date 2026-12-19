@@ -214,7 +214,7 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
             account_name: accountName,
             transaction_reference: txRef || null,
             narration: narration || null,
-            allocations: allocList,
+            allocations: allocList.length > 0 ? allocList : null,
           }),
         });
         setNotice(`Payment updated in place (${res.voucher_type} / ${res.voucher_number} · ₹${res.amount}). Party Ledger refreshed.`);
@@ -231,7 +231,7 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
             account_name: accountName,
             transaction_reference: txRef || null,
             narration: narration || null,
-            allocations: allocList,
+            allocations: allocList.length > 0 ? allocList : null,
             idempotency_key: `pmt-${customerId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           }),
         });
