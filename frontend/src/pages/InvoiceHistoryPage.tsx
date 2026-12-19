@@ -66,7 +66,10 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
   };
 
   useEffect(() => {
-    void load();
+    const timer = setTimeout(() => {
+      void load();
+    }, q ? 250 : 0);
+    return () => clearTimeout(timer);
   }, [category, customerId, issueDate, fy, q]);
 
   const confirmCancelInv = async (e: React.FormEvent) => {

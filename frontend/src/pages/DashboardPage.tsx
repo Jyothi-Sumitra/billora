@@ -117,8 +117,6 @@ export function DashboardPage({ Shell }: { Shell: React.FC<{ children: React.Rea
     api<FinancialYearOption[]>('/api/financial-years')
       .then((list) => {
         setFys(list);
-        const cur = list.find((x) => x.is_current) || list[0];
-        if (cur) setSelectedFy(cur.short);
       })
       .catch(() => {});
   }, []);
