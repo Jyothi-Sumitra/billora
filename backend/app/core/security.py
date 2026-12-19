@@ -67,6 +67,37 @@ def create_access_token(
     return jwt.encode(payload, s.secret_key, algorithm=ALGORITHM)
 
 
+def create_refresh_token(
+    subject: str,
+    token_version: int = 1,
+    role: str | None = None,
+    business_id: int | None = None,
+    membership_token_version: int | None = None,
+    context_type: str = "BUSINESS",
+    jti: str | None = None,
+) -> str:
+    s = get_settings()
+    now = datetime.now(timezone.utc)
+    exp = now + timedelta(days=s.refresh_token_expire_days)
+    payload: dict = {
+        "sub": subject,
+        "tv": token_version,
+        "type": "refresh",
+        "ctx": context_type,
+        "iat": now,
+        "exp": exp,
+    }
+    if role:
+        payload["role"] = role
+    if business_id is not None:
+        payload["bid"] = business_id
+    if membership_token_version is not None:
+        payload["mtv"] = membership_token_version
+    if jti:
+        payload["jti"] = jti
+    return jwt.encode(payload, s.secret_key, algorithm=ALGORITHM)
+
+
 def check_db_rate_limit(platform_db, bucket_key: str, max_attempts: int = 10, window_seconds: int = 300) -> None:
     from app.models import RateLimitCounter
 

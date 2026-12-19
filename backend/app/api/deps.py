@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -60,6 +60,17 @@ def decode_access_token(token: str) -> dict:
     return payload
 
 
+def decode_refresh_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, get_settings().secret_key, algorithms=["HS256"])
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired. Please sign in again.")
+
+    if not payload.get("sub") or payload.get("type") != "refresh":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+    return payload
+
+
 def current_token_claims(token: str = Depends(oauth2_scheme)) -> dict:
     return decode_access_token(token)
 
@@ -87,8 +98,9 @@ def current_user(
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         if not sess or sess.revoked_at is not None or now > sess.expires_at:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or revoked. Please sign in again.")
-        sess.last_seen_at = now
-        db.commit()
+        if sess.last_seen_at is None or (now - sess.last_seen_at) > timedelta(seconds=60):
+            sess.last_seen_at = now
+            db.commit()
 
     return user
 

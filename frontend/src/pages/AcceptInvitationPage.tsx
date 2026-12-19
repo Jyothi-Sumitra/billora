@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { API, api, clearDevBusinessContext } from '../services/api';
+import { API, api, clearDevBusinessContext, saveAuthTokens } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { GoogleButton } from './AuthPages';
 
@@ -48,13 +48,12 @@ export function AcceptInvitationPage() {
     setBusy(true);
     try {
       clearDevBusinessContext();
-      const res = await api<{ access_token: string; role: string }>('/api/invitations/accept', {
+      const res = await api<{ access_token: string; refresh_token?: string; role: string }>('/api/invitations/accept', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ token, ...payload }),
       });
-      localStorage.setItem('token', res.access_token);
-      localStorage.setItem('user_role', res.role);
+      saveAuthTokens(res.access_token, res.refresh_token, res.role);
       await refreshAuth();
       nav('/dashboard');
     } catch (e) {

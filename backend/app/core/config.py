@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     platform_database_url: str = ""
     secret_key: str = "development-only-change-me"
     access_token_expire_minutes: int = 480
+    refresh_token_expire_days: int = 30
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     google_client_id: str = ""
     support_email: str = "jyothisumitravaddi@gmail.com"

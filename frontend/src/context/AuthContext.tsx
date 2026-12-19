@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { api, clearAuthStorage, clearDevBusinessContext } from '../services/api';
+import { api, clearAuthStorage, clearDevBusinessContext, saveAuthTokens } from '../services/api';
 import { applyAppearancePreferences } from '../pages/settings/theme';
 
 export interface WorkspaceMembership {
@@ -49,10 +49,12 @@ const SUPPORT_READ_PERMS = new Set([
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthStateUser | null>(null);
-  const [loading, setLoading] = useState<boolean>(Boolean(localStorage.getItem('token')));
+  const [loading, setLoading] = useState<boolean>(
+    Boolean(localStorage.getItem('token') || localStorage.getItem('refresh_token'))
+  );
 
   const refreshAuth = useCallback(async (): Promise<AuthStateUser | null> => {
-    const token = localStorage.getItem('token');
+    const token = localStorage.getItem('token') || localStorage.getItem('refresh_token');
     if (!token) {
       setUser(null);
       setLoading(false);
@@ -92,13 +94,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const switchContext = useCallback(
     async (contextType: 'DEVELOPER' | 'BUSINESS', businessId?: number) => {
-      const res = await api<{ access_token: string; role: string }>('/api/auth/switch-context', {
+      const res = await api<{ access_token: string; refresh_token?: string; role: string }>('/api/auth/switch-context', {
         method: 'POST',
         body: JSON.stringify({ context_type: contextType, business_id: businessId ?? null }),
       });
       clearDevBusinessContext();
-      localStorage.setItem('token', res.access_token);
-      localStorage.setItem('user_role', res.role);
+      saveAuthTokens(res.access_token, res.refresh_token, res.role);
       await refreshAuth();
     },
     [refreshAuth]

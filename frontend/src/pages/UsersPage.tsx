@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { KeyRound, ShieldCheck, UserPlus, Users as UsersIcon } from 'lucide-react';
-import { api } from '../services/api';
+import { api, saveAuthTokens } from '../services/api';
 
 type UserRoleType = 'DEVELOPER' | 'ADMIN' | 'ACCOUNTANT';
 
@@ -144,12 +144,12 @@ export function UsersPage({
     setMsg('');
     setErr('');
     try {
-      const res = await api<{ access_token: string }>('/api/auth/change-password', {
+      const res = await api<{ access_token: string; refresh_token?: string }>('/api/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
       });
       if (res.access_token) {
-        localStorage.setItem('token', res.access_token);
+        saveAuthTokens(res.access_token, res.refresh_token);
       }
       setCurrentPassword('');
       setNewPassword('');

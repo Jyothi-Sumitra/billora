@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
-import { API, api, clearDevBusinessContext } from '../services/api';
+import { API, api, clearDevBusinessContext, saveAuthTokens } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
 declare global {
@@ -97,10 +97,9 @@ export function LoginPage() {
   const [resetEmail, setResetEmail] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const routeAfterAuth = async (d: { access_token: string; needs_business_setup?: boolean; role?: string; context_type?: string }) => {
+  const routeAfterAuth = async (d: { access_token: string; refresh_token?: string; needs_business_setup?: boolean; role?: string; context_type?: string }) => {
     clearDevBusinessContext();
-    localStorage.setItem('token', d.access_token);
-    if (d.role) localStorage.setItem('user_role', d.role);
+    saveAuthTokens(d.access_token, d.refresh_token, d.role);
     await refreshAuth();
     if (d.context_type === 'DEVELOPER' || d.role === 'DEVELOPER') {
       nav('/dev');
@@ -274,13 +273,12 @@ export function RegisterPage() {
     setBusy(true);
     try {
       clearDevBusinessContext();
-      const res = await api<{ access_token: string; role?: string }>('/api/auth/register/verify-otp', {
+      const res = await api<{ access_token: string; refresh_token?: string; role?: string }>('/api/auth/register/verify-otp', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ email, otp }),
       });
-      localStorage.setItem('token', res.access_token);
-      if (res.role) localStorage.setItem('user_role', res.role);
+      saveAuthTokens(res.access_token, res.refresh_token, res.role);
       await refreshAuth();
       nav('/onboarding');
     } catch (e) {
@@ -294,13 +292,12 @@ export function RegisterPage() {
     setError('');
     try {
       clearDevBusinessContext();
-      const d = await api<{ access_token: string; needs_business_setup?: boolean; role?: string; context_type?: string }>('/api/auth/google', {
+      const d = await api<{ access_token: string; refresh_token?: string; needs_business_setup?: boolean; role?: string; context_type?: string }>('/api/auth/google', {
         method: 'POST',
         headers: {},
         body: JSON.stringify({ id_token: credential }),
       });
-      localStorage.setItem('token', d.access_token);
-      if (d.role) localStorage.setItem('user_role', d.role);
+      saveAuthTokens(d.access_token, d.refresh_token, d.role);
       await refreshAuth();
       if (d.context_type === 'DEVELOPER' || d.role === 'DEVELOPER') {
         nav('/dev');
@@ -405,7 +402,7 @@ export function OnboardingPage() {
     setError('');
     setBusy(true);
     try {
-      const bizRes = await api<{ access_token?: string }>('/api/business', {
+      const bizRes = await api<{ access_token?: string; refresh_token?: string }>('/api/business', {
         method: 'POST',
         body: JSON.stringify({
           ...form,
@@ -417,8 +414,7 @@ export function OnboardingPage() {
         }),
       });
       if (bizRes?.access_token) {
-        localStorage.setItem('token', bizRes.access_token);
-        localStorage.setItem('user_role', 'ADMIN');
+        saveAuthTokens(bizRes.access_token, bizRes.refresh_token, 'ADMIN');
       }
       await refreshAuth();
       nav('/dashboard');
