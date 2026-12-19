@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
   BookOpen,
+  CreditCard,
   History as HistoryIcon,
   LayoutDashboard,
   LogOut,
@@ -163,6 +164,7 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
         <Link className={cls('/customers')} to="/customers"><Users size={16} /> Add customers</Link>
         <Link className={cls('/products')} to="/products"><Package size={16} /> Add products</Link>
         <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments &amp; vouchers</Link>
+        <Link className={cls('/subscription')} to="/subscription"><CreditCard size={16} /> Subscription</Link>
         <Link className={cls('/settings')} to="/settings" style={{ marginTop: 'auto' }}><Settings size={16} /> Settings</Link>
       </aside>
       <main>{children}</main>
@@ -224,7 +226,7 @@ export function ProtectedRoute({
 }) {
   const nav = useNavigate();
   const { user, loading, isSupportMode, hasPermission } = useAuth();
-  const hasToken = Boolean(localStorage.getItem('token'));
+  const hasToken = Boolean(localStorage.getItem('token') || localStorage.getItem('refresh_token'));
   if (!hasToken) return <Navigate to="/login" replace />;
   if (loading) {
     return (

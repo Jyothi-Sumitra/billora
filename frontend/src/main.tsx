@@ -15,6 +15,7 @@ import { LoginPage, OnboardingPage, RegisterPage, ResetPasswordPage } from './pa
 import { AcceptInvitationPage } from './pages/AcceptInvitationPage';
 import { DeveloperConsolePage } from './pages/DeveloperConsolePage';
 import { SettingsPage } from './pages/settings/SettingsPage';
+import { SubscriptionPage } from './pages/SubscriptionPage';
 import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
@@ -567,6 +568,7 @@ function App() {
       <Route path="/accounts" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/reports" element={<ProtectedRoute permission="reports.read"><CustomerAccountsPage Shell={RoleShell} defaultTab="outstanding" /></ProtectedRoute>} />
       <Route path="/payments" element={<ProtectedRoute permission="payments.read"><PaymentsPage Shell={RoleShell} /></ProtectedRoute>} />
+      <Route path="/subscription" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><SubscriptionPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/products" element={<ProtectedRoute permission="products.read"><Catalogue kind="products" /></ProtectedRoute>} />
       <Route path="/customers" element={<ProtectedRoute permission="customers.read"><Catalogue kind="customers" /></ProtectedRoute>} />
       <Route path="/settings" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><SettingsPage Shell={RoleShell} /></ProtectedRoute>} />
