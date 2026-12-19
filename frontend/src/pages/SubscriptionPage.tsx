@@ -19,11 +19,24 @@ interface AvailablePlanOption {
   features: Record<string, boolean>;
 }
 
+interface PendingPlanRequest {
+  id: number;
+  plan_code: string;
+  plan_name: string;
+  billing_cycle: string;
+  amount_inr: string;
+  payment_mode: string;
+  payment_reference: string;
+  status: string;
+  created_at?: string | null;
+}
+
 interface SubscriptionOverview {
   business_id: number;
   status: string;
   billing_cycle?: 'MONTHLY' | 'ANNUAL' | string;
   current_rate_inr?: string;
+  pending_request?: PendingPlanRequest | null;
   plan: {
     id: number;
     code: string;
@@ -77,22 +90,68 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
   const [planCycleView, setPlanCycleView] = useState<'MONTHLY' | 'ANNUAL'>('MONTHLY');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [selectedPlan, setSelectedPlan] = useState<AvailablePlanOption | null>(null);
+  const [paymentMode, setPaymentMode] = useState<'UPI' | 'BANK_TRANSFER' | 'CHEQUE' | 'OTHER'>('UPI');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [paymentNotes, setPaymentNotes] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
+  const loadSub = async () => {
     setLoading(true);
     setError('');
-    Promise.all([
-      api('/api/business').catch(() => null),
-      api<SubscriptionOverview>('/api/subscription/me'),
-    ])
-      .then(([biz, sub]) => {
-        setBusiness(biz);
-        setSubInfo(sub);
-        setPlanCycleView(sub.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY');
-      })
-      .catch((e) => setError((e as Error).message))
-      .finally(() => setLoading(false));
+    try {
+      const [biz, sub] = await Promise.all([
+        api('/api/business').catch(() => null),
+        api<SubscriptionOverview>('/api/subscription/me'),
+      ]);
+      setBusiness(biz);
+      setSubInfo(sub);
+      setPlanCycleView(sub.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSub();
   }, []);
+
+  const submitPlanPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPlan || !paymentRef.trim()) return;
+    setSubmitting(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api<{ plan_name: string; billing_cycle: string; amount_inr: string; payment_reference: string }>(
+        '/api/subscription/request-plan',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            plan_code: selectedPlan.code,
+            billing_cycle: planCycleView,
+            payment_mode: paymentMode,
+            payment_reference: paymentRef.trim(),
+            notes: paymentNotes.trim() || null,
+          }),
+        },
+      );
+      setNotice(
+        `Payment reference ${res.payment_reference} (₹ ${Number(res.amount_inr).toLocaleString('en-IN')}) submitted for ${res.plan_name} (${res.billing_cycle === 'ANNUAL' ? 'Annually' : 'Monthly'}). Your plan will be activated once verified.`,
+      );
+      setSelectedPlan(null);
+      setPaymentRef('');
+      setPaymentNotes('');
+      await loadSub();
+    } catch (ex) {
+      setError((ex as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <Shell>
@@ -106,6 +165,7 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
       </header>
 
       {error && <div className="error">{error}</div>}
+      {notice && <p className="notice">{notice}</p>}
       {loading && (
         <div className="card">
           <p className="muted-note">Loading subscription details...</p>
@@ -151,6 +211,25 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
                 )}
               </div>
             </div>
+
+            {subInfo.pending_request && (
+              <div
+                style={{
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 10,
+                  padding: '12px 14px',
+                  marginBottom: 14,
+                  color: '#1e3a8a',
+                  fontSize: 13,
+                }}
+              >
+                <strong>Pending Payment Verification:</strong> You selected{' '}
+                <strong>{subInfo.pending_request.plan_name}</strong> ({subInfo.pending_request.billing_cycle === 'ANNUAL' ? 'Annually' : 'Monthly'}) —{' '}
+                ₹ {Number(subInfo.pending_request.amount_inr).toLocaleString('en-IN')} via {subInfo.pending_request.payment_mode} (Ref:{' '}
+                <code>{subInfo.pending_request.payment_reference}</code>). Your plan will be activated once payment is verified.
+              </div>
+            )}
 
             {subInfo.warnings.length > 0 && (
               <div
@@ -308,20 +387,94 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
                       {isCurrent ? (
                         <span className="badge badge-invoice">Current ({cycleLabel})</span>
                       ) : (
-                        subInfo.upgrade_contact_email && (
-                          <a
-                            className="btn-secondary"
-                            href={`mailto:${subInfo.upgrade_contact_email}?subject=${encodeURIComponent(`Plan Switch Request: ${pl.name} (${pl.code}) - ${cycleLabel} for ${business?.name || 'JOBILLS'}`)}`}
-                            style={{ textDecoration: 'none', fontSize: 12, padding: '6px 10px', display: 'inline-block' }}
+                        hasPermission('settings.manage') && (
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ width: 'auto', margin: 0, fontSize: 12.5, padding: '7px 12px' }}
+                            disabled={Boolean(subInfo.pending_request)}
+                            onClick={() => {
+                              setSelectedPlan(pl);
+                              setPaymentMode('UPI');
+                              setPaymentRef('');
+                              setPaymentNotes('');
+                              setError('');
+                            }}
                           >
-                            Request {cycleLabel}
-                          </a>
+                            {subInfo.pending_request ? 'Awaiting Verification' : `Choose ${cycleLabel}`}
+                          </button>
                         )
                       )}
                     </div>
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {selectedPlan && (
+            <div className="modal-backdrop">
+              <form className="modal-card" onSubmit={submitPlanPayment}>
+                <h2 style={{ marginTop: 0 }}>Confirm Plan &amp; Submit Payment</h2>
+                <p className="muted-note" style={{ marginTop: 0 }}>
+                  Selected: <strong>{selectedPlan.name}</strong> ({planCycleView === 'ANNUAL' ? 'Annually' : 'Monthly'}) —{' '}
+                  <strong>
+                    ₹ {Number(planCycleView === 'ANNUAL' ? selectedPlan.price_inr_yearly : selectedPlan.price_inr_monthly).toLocaleString('en-IN')}
+                  </strong>
+                  .
+                </p>
+                <div
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: 12.5,
+                    color: '#334155',
+                    marginBottom: 12,
+                  }}
+                >
+                  Complete your payment via UPI / Bank Transfer, then enter the transaction/UTR reference below. Once verified, your{' '}
+                  <strong>{selectedPlan.name}</strong> plan will be enabled automatically for{' '}
+                  {planCycleView === 'ANNUAL' ? '365 days' : '30 days'}.
+                  {subInfo.upgrade_contact_email ? ` Support: ${subInfo.upgrade_contact_email}` : ''}
+                </div>
+                <label>
+                  Payment Mode
+                  <select value={paymentMode} onChange={(e) => setPaymentMode(e.target.value as typeof paymentMode)}>
+                    <option value="UPI">UPI</option>
+                    <option value="BANK_TRANSFER">Bank Transfer (NEFT / IMPS / RTGS)</option>
+                    <option value="CHEQUE">Cheque</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                </label>
+                <label>
+                  Transaction / UTR Reference *
+                  <input
+                    required
+                    minLength={3}
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="e.g. 432109876543 / NEFT-2026-001"
+                  />
+                </label>
+                <label>
+                  Notes (Optional)
+                  <input
+                    value={paymentNotes}
+                    onChange={(e) => setPaymentNotes(e.target.value)}
+                    placeholder="Any additional payment details"
+                  />
+                </label>
+                <div className="row-gap" style={{ marginTop: 12 }}>
+                  <button type="submit" className="primary" disabled={submitting}>
+                    {submitting ? 'Submitting...' : 'Submit Payment for Verification'}
+                  </button>
+                  <button type="button" className="secondary" onClick={() => setSelectedPlan(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </form>
             </div>
           )}
         </>

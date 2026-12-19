@@ -244,7 +244,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [subSearch, setSubSearch] = useState('');
   const [subStatus, setSubStatus] = useState('');
   const [subPage, setSubPage] = useState(1);
-  const [subs, setSubs] = useState<Paged<SubscriptionRow> & { plans: PlanRow[]; history: any[] }>({ items: [], plans: [], history: [], total: 0, page: 1, page_size: 20 });
+  const [subs, setSubs] = useState<Paged<SubscriptionRow> & { plans: PlanRow[]; history: any[]; payment_requests?: any[] }>({ items: [], plans: [], history: [], payment_requests: [], total: 0, page: 1, page_size: 20 });
   const [editSubRow, setEditSubRow] = useState<SubscriptionRow | null>(null);
   const [subForm, setSubForm] = useState({ plan_code: 'FREE_LEGACY', status: 'LEGACY_EXEMPT', billing_cycle: 'MONTHLY', trial_ends_at: '', current_period_end: '', grace_ends_at: '', notes: '' });
   const [transitionSubRow, setTransitionSubRow] = useState<SubscriptionRow | null>(null);
@@ -612,6 +612,27 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
         method: 'POST',
       });
       setMsg(`Lifecycle sweep complete: checked ${res.evaluated ?? res.processed ?? 0} businesses, transitioned ${res.transitioned}.`);
+      await Promise.all([loadHeader(), loadSubscriptions(subPage)]);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+
+  const reviewPaymentRequest = async (reqId: number, decision: 'APPROVE' | 'REJECT') => {
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api<{ status: string; plan_code: string; billing_cycle: string }>(
+        `/api/developer/subscription-requests/${reqId}/review`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            review_notes: decision === 'APPROVE' ? 'Payment verified and plan activated.' : 'Payment reference could not be verified.',
+          }),
+        },
+      );
+      setMsg(`Payment request #${reqId} ${res.status} (${res.plan_code} · ${res.billing_cycle}).`);
       await Promise.all([loadHeader(), loadSubscriptions(subPage)]);
     } catch (ex) {
       setErr((ex as Error).message);
@@ -1041,6 +1062,50 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
               </table>
             </div>
           </div>
+
+          {(subs.payment_requests?.length ?? 0) > 0 && (
+            <div className="card">
+              <h2 style={{ marginTop: 0 }}>Plan Payment Requests ({subs.payment_requests!.filter((r) => r.status === 'PENDING').length} Pending)</h2>
+              <div style={{ overflowX: 'auto' }}>
+                <table>
+                  <thead><tr><th>Business</th><th>Requested Plan</th><th>Amount &amp; Mode</th><th>Reference / UTR</th><th>Status</th><th /></tr></thead>
+                  <tbody>
+                    {subs.payment_requests!.map((pr: any) => (
+                      <tr key={pr.id}>
+                        <td><strong>{pr.business_name}</strong><br /><small className="muted-note">{pr.requested_by_email}</small></td>
+                        <td><strong>{pr.plan_name}</strong> ({pr.plan_code})<br /><small className="muted-note">{pr.billing_cycle === 'ANNUAL' ? 'Annually (365d)' : 'Monthly (30d)'}</small></td>
+                        <td>₹{Number(pr.amount_inr || 0).toLocaleString('en-IN')}<br /><small className="muted-note">{pr.payment_mode}</small></td>
+                        <td><code>{pr.payment_reference}</code>{pr.notes ? <><br /><small className="muted-note">{pr.notes}</small></> : null}</td>
+                        <td><span className={`badge ${pr.status === 'APPROVED' ? 'badge-paid' : pr.status === 'PENDING' ? 'badge-invoice' : 'badge-muted'}`}>{pr.status}</span></td>
+                        <td>
+                          {pr.status === 'PENDING' && (
+                            <div className="row-gap">
+                              <button
+                                type="button"
+                                className="primary"
+                                style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
+                                onClick={() => void reviewPaymentRequest(pr.id, 'APPROVE')}
+                              >
+                                Approve &amp; Activate
+                              </button>
+                              <button
+                                type="button"
+                                className="plain"
+                                style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
+                                onClick={() => void reviewPaymentRequest(pr.id, 'REJECT')}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <div className="card">
             <div className="card-head-row" style={{ flexWrap: 'wrap', gap: 10 }}>
