@@ -429,3 +429,68 @@ def test_plan_entitlements_tenant_isolation_and_historical_access_when_expired(s
     me_b = client.get("/api/subscription/me", headers=h_admin_b).json()
     assert me_b["business_id"] == ids["biz_b"]
     assert me_b["usage"]["customers"] == 1
+
+
+def test_monthly_and_annual_billing_cycles(sub_ctx):
+    client, _, _, ids, _ = sub_ctx
+
+    h_dev = _auth(client, "dev@jobills.in", "DevPass123!")
+    h_b = _auth(client, "owner-b@acme.com", "OwnerBPass123!")
+
+    # Activate Business B on STARTER_TEST Monthly -> ~30 days, monthly INR rate
+    act_m = client.post(
+        f"/api/developer/businesses/{ids['biz_b']}/subscription/transition",
+        headers=h_dev,
+        json={"action": "activate", "plan_code": "STARTER_TEST", "billing_cycle": "MONTHLY", "notes": "Monthly signup"},
+    )
+    assert act_m.status_code == 200, act_m.text
+    d_m = act_m.json()
+    assert d_m["billing_cycle"] == "MONTHLY"
+    assert d_m["current_rate_inr"] == "999.00"
+    assert 29 <= d_m["dates"]["days_remaining"] <= 30
+
+    # Switch & renew Business B on ANNUAL -> extends by 365 days & uses yearly INR rate
+    act_y = client.post(
+        f"/api/developer/businesses/{ids['biz_b']}/subscription/transition",
+        headers=h_dev,
+        json={"action": "renew", "plan_code": "STARTER_TEST", "billing_cycle": "ANNUAL", "notes": "Switched to annual"},
+    )
+    assert act_y.status_code == 200, act_y.text
+    d_y = act_y.json()
+    assert d_y["billing_cycle"] == "ANNUAL"
+    assert d_y["current_rate_inr"] == "9999.00"
+    assert d_y["dates"]["days_remaining"] >= 390  # 30 remaining + 365 renewed
+
+    # Invalid billing_cycle rejected cleanly
+    bad = client.post(
+        f"/api/developer/businesses/{ids['biz_b']}/subscription/transition",
+        headers=h_dev,
+        json={"action": "activate", "billing_cycle": "WEEKLY"},
+    )
+    assert bad.status_code == 422
+
+    # Admin /api/subscription/me exposes billing_cycle, current_rate_inr, and available_plans with annual savings %
+    me = client.get("/api/subscription/me", headers=h_b).json()
+    assert me["billing_cycle"] == "ANNUAL"
+    assert me["current_rate_inr"] == "9999.00"
+    starter_opts = [p for p in me["available_plans"] if p["code"] == "STARTER_TEST"]
+    assert len(starter_opts) == 1
+    assert starter_opts[0]["price_inr_monthly"] == "999.00"
+    assert starter_opts[0]["price_inr_yearly"] == "9999.00"
+    assert starter_opts[0]["annual_savings_pct"] == 17  # (999*12 - 9999) / (999*12) = 16.59% -> 17%
+
+    # Developer subscription listing & history reflect billing_cycle and effective rate
+    dev_subs = client.get("/api/developer/subscriptions", headers=h_dev).json()
+    b_row = [x for x in dev_subs["items"] if x["business_id"] == ids["biz_b"]][0]
+    assert b_row["billing_cycle"] == "ANNUAL"
+    assert b_row["effective_price_inr"] == "9999.00"
+    assert dev_subs["history"][0]["billing_cycle"] == "ANNUAL"
+
+    # Developer PUT edit can switch billing_cycle back to MONTHLY
+    upd = client.put(
+        f"/api/developer/businesses/{ids['biz_b']}/subscription",
+        headers=h_dev,
+        json={"plan_code": "STARTER_TEST", "status": "ACTIVE", "billing_cycle": "MONTHLY", "notes": "Back to monthly"},
+    )
+    assert upd.status_code == 200, upd.text
+    assert client.get("/api/subscription/me", headers=h_b).json()["billing_cycle"] == "MONTHLY"

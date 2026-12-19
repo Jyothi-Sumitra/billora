@@ -113,6 +113,10 @@ interface SubscriptionRow {
   plan_code: string;
   plan_name: string;
   status: string;
+  billing_cycle?: 'MONTHLY' | 'ANNUAL' | string;
+  effective_price_inr?: string;
+  price_inr_monthly?: string;
+  price_inr_yearly?: string;
   trial_ends_at: string | null;
   current_period_end: string | null;
   grace_ends_at?: string | null;
@@ -242,11 +246,12 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
   const [subPage, setSubPage] = useState(1);
   const [subs, setSubs] = useState<Paged<SubscriptionRow> & { plans: PlanRow[]; history: any[] }>({ items: [], plans: [], history: [], total: 0, page: 1, page_size: 20 });
   const [editSubRow, setEditSubRow] = useState<SubscriptionRow | null>(null);
-  const [subForm, setSubForm] = useState({ plan_code: 'FREE_LEGACY', status: 'LEGACY_EXEMPT', trial_ends_at: '', current_period_end: '', grace_ends_at: '', notes: '' });
+  const [subForm, setSubForm] = useState({ plan_code: 'FREE_LEGACY', status: 'LEGACY_EXEMPT', billing_cycle: 'MONTHLY', trial_ends_at: '', current_period_end: '', grace_ends_at: '', notes: '' });
   const [transitionSubRow, setTransitionSubRow] = useState<SubscriptionRow | null>(null);
   const [transitionForm, setTransitionForm] = useState({
     action: 'start_trial',
     plan_code: 'FREE_LEGACY',
+    billing_cycle: 'MONTHLY',
     trial_days: '14',
     period_days: '30',
     grace_days: '7',
@@ -554,6 +559,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
         body: JSON.stringify({
           plan_code: subForm.plan_code,
           status: subForm.status,
+          billing_cycle: subForm.billing_cycle,
           trial_ends_at: subForm.trial_ends_at || null,
           current_period_end: subForm.current_period_end || null,
           grace_ends_at: subForm.grace_ends_at || null,
@@ -581,6 +587,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
           body: JSON.stringify({
             action: transitionForm.action,
             plan_code: transitionForm.plan_code || null,
+            billing_cycle: transitionForm.billing_cycle || null,
             trial_days: transitionForm.trial_days ? Number(transitionForm.trial_days) : null,
             period_days: transitionForm.period_days ? Number(transitionForm.period_days) : null,
             grace_days: transitionForm.grace_days ? Number(transitionForm.grace_days) : null,
@@ -985,7 +992,11 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                           {pl.name}
                           <br /><small className="muted-note">Trial {pl.trial_days ?? 14}d · Grace {pl.grace_period_days ?? 7}d</small>
                         </td>
-                        <td>₹{pl.price_inr_monthly} / ₹{pl.price_inr_yearly}</td>
+                        <td>
+                          ₹{Number(pl.price_inr_monthly || 0).toLocaleString('en-IN')}/mo
+                          <br />
+                          <small className="muted-note">₹{Number(pl.price_inr_yearly || 0).toLocaleString('en-IN')}/yr</small>
+                        </td>
                         <td>
                           <small>
                             {pl.max_users ?? '∞'} users · {pl.max_invoices_per_month ?? '∞'} inv/mo<br />
@@ -1059,7 +1070,15 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                   {subs.items.map((s) => (
                     <tr key={s.id}>
                       <td><strong>{s.business_name}</strong><br /><small className="muted-note">{s.business_status}</small></td>
-                      <td>{s.plan_code} · {s.plan_name}</td>
+                      <td>
+                        <strong>{s.plan_code}</strong> · {s.plan_name}
+                        <br />
+                        <small className="muted-note">
+                          {s.billing_cycle === 'ANNUAL' ? 'Annually' : 'Monthly'}
+                          {' · '}
+                          ₹{Number(s.effective_price_inr || 0).toLocaleString('en-IN')}/{s.billing_cycle === 'ANNUAL' ? 'yr' : 'mo'}
+                        </small>
+                      </td>
                       <td><span className="badge badge-invoice">{s.status}</span></td>
                       <td>
                         {s.usage ? (
@@ -1082,12 +1101,14 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                             className="primary"
                             style={{ width: 'auto', margin: 0, padding: '5px 10px' }}
                             onClick={() => {
+                              const cyc = s.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
                               setTransitionSubRow(s);
                               setTransitionForm({
                                 action: s.status === 'TRIALING' ? 'extend_trial' : 'activate',
                                 plan_code: s.plan_code,
+                                billing_cycle: cyc,
                                 trial_days: '14',
-                                period_days: '30',
+                                period_days: cyc === 'ANNUAL' ? '365' : '30',
                                 grace_days: '7',
                                 payment_reference: '',
                                 notes: '',
@@ -1105,6 +1126,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                               setSubForm({
                                 plan_code: s.plan_code,
                                 status: s.status,
+                                billing_cycle: s.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY',
                                 trial_ends_at: s.trial_ends_at ? s.trial_ends_at.slice(0, 10) : '',
                                 current_period_end: s.current_period_end ? s.current_period_end.slice(0, 10) : '',
                                 grace_ends_at: s.grace_ends_at ? s.grace_ends_at.slice(0, 10) : '',
@@ -1134,7 +1156,7 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                     <tr key={h.id}>
                       <td><small>{fmtDate(h.created_at)}</small></td>
                       <td>#{h.business_id}</td>
-                      <td><strong>{h.event_type}</strong></td>
+                      <td><strong>{h.event_type}</strong>{h.billing_cycle ? <><br /><small className="muted-note">{h.billing_cycle}</small></> : null}</td>
                       <td><small>{h.effective_to ? String(h.effective_to).slice(0, 10) : '-'}</small></td>
                       <td><small>{h.payment_reference || '-'}</small></td>
                       <td><small>{h.notes || '-'}</small></td>
@@ -1711,17 +1733,26 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                 {subs.plans.map((pl) => <option key={pl.id} value={pl.code}>{pl.code} — {pl.name}</option>)}
               </select>
             </label>
-            <label>
-              Status
-              <select value={subForm.status} onChange={(e) => setSubForm({ ...subForm, status: e.target.value })}>
-                <option value="LEGACY_EXEMPT">LEGACY_EXEMPT</option>
-                <option value="TRIALING">TRIALING</option>
-                <option value="ACTIVE">ACTIVE</option>
-                <option value="PAST_DUE">PAST_DUE</option>
-                <option value="SUSPENDED">SUSPENDED</option>
-                <option value="CANCELLED">CANCELLED</option>
-              </select>
-            </label>
+            <div className="item">
+              <label>
+                Status
+                <select value={subForm.status} onChange={(e) => setSubForm({ ...subForm, status: e.target.value })}>
+                  <option value="LEGACY_EXEMPT">LEGACY_EXEMPT</option>
+                  <option value="TRIALING">TRIALING</option>
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="PAST_DUE">PAST_DUE</option>
+                  <option value="SUSPENDED">SUSPENDED</option>
+                  <option value="CANCELLED">CANCELLED</option>
+                </select>
+              </label>
+              <label>
+                Billing Cycle
+                <select value={subForm.billing_cycle} onChange={(e) => setSubForm({ ...subForm, billing_cycle: e.target.value })}>
+                  <option value="MONTHLY">Monthly</option>
+                  <option value="ANNUAL">Annually</option>
+                </select>
+              </label>
+            </div>
             <div className="item">
               <label>Trial Ends<input type="date" value={subForm.trial_ends_at} onChange={(e) => setSubForm({ ...subForm, trial_ends_at: e.target.value })} /></label>
               <label>Period Ends<input type="date" value={subForm.current_period_end} onChange={(e) => setSubForm({ ...subForm, current_period_end: e.target.value })} /></label>
@@ -1756,12 +1787,42 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                 <option value="set_legacy_exempt">Mark Legacy Exempt</option>
               </select>
             </label>
-            <label>
-              Target Plan
-              <select value={transitionForm.plan_code} onChange={(e) => setTransitionForm({ ...transitionForm, plan_code: e.target.value })}>
-                {subs.plans.map((pl) => <option key={pl.id} value={pl.code}>{pl.code} — {pl.name}</option>)}
-              </select>
-            </label>
+            <div className="item">
+              <label>
+                Target Plan
+                <select value={transitionForm.plan_code} onChange={(e) => setTransitionForm({ ...transitionForm, plan_code: e.target.value })}>
+                  {subs.plans.map((pl) => <option key={pl.id} value={pl.code}>{pl.code} — {pl.name}</option>)}
+                </select>
+              </label>
+              <label>
+                Billing Cycle
+                <select
+                  value={transitionForm.billing_cycle}
+                  onChange={(e) => {
+                    const cyc = e.target.value === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
+                    setTransitionForm({
+                      ...transitionForm,
+                      billing_cycle: cyc,
+                      period_days: cyc === 'ANNUAL' ? '365' : '30',
+                    });
+                  }}
+                >
+                  <option value="MONTHLY">Monthly (30 days)</option>
+                  <option value="ANNUAL">Annually (365 days)</option>
+                </select>
+              </label>
+            </div>
+            {(() => {
+              const selPlan = subs.plans.find((p) => p.code === transitionForm.plan_code);
+              if (!selPlan) return null;
+              const rate = transitionForm.billing_cycle === 'ANNUAL' ? selPlan.price_inr_yearly : selPlan.price_inr_monthly;
+              return (
+                <div className="muted-note" style={{ fontSize: 12, marginBottom: 8 }}>
+                  Selected Rate: <strong>₹{Number(rate || 0).toLocaleString('en-IN')}</strong>{' '}
+                  / {transitionForm.billing_cycle === 'ANNUAL' ? 'year' : 'month'}
+                </div>
+              );
+            })()}
             <div className="item">
               <label>Trial Days<input type="number" min={1} max={365} value={transitionForm.trial_days} onChange={(e) => setTransitionForm({ ...transitionForm, trial_days: e.target.value })} /></label>
               <label>Period Days<input type="number" min={1} max={1095} value={transitionForm.period_days} onChange={(e) => setTransitionForm({ ...transitionForm, period_days: e.target.value })} /></label>

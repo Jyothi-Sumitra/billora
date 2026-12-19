@@ -35,7 +35,12 @@ from app.models import (
 )
 from app.services.audit import log_platform_audit
 from app.services.mailer import is_email_configured
-from app.services.subscriptions import VALID_STATUS_TRANSITIONS, get_business_usage
+from app.services.subscriptions import (
+    VALID_STATUS_TRANSITIONS,
+    effective_plan_price,
+    get_business_usage,
+    normalize_billing_cycle,
+)
 
 DEFAULT_PLATFORM_CONFIG: dict[str, object] = {
     "registration_enabled": True,
@@ -348,6 +353,7 @@ def get_business_metadata(db: Session, business_id: int) -> dict:
             "plan_code": sub_pair[1].code,
             "plan_name": sub_pair[1].name,
             "status": sub_pair[0].status.value,
+            "billing_cycle": normalize_billing_cycle(getattr(sub_pair[0], "billing_cycle", None)),
             "trial_ends_at": sub_pair[0].trial_ends_at.isoformat() if sub_pair[0].trial_ends_at else None,
             "current_period_end": sub_pair[0].current_period_end.isoformat() if sub_pair[0].current_period_end else None,
         }
@@ -553,6 +559,10 @@ def list_subscriptions_view(
                 "plan_code": pl.code,
                 "plan_name": pl.name,
                 "status": sub.status.value,
+                "billing_cycle": normalize_billing_cycle(getattr(sub, "billing_cycle", None)),
+                "effective_price_inr": str(effective_plan_price(pl, getattr(sub, "billing_cycle", None))),
+                "price_inr_monthly": str(pl.price_inr_monthly),
+                "price_inr_yearly": str(pl.price_inr_yearly),
                 "trial_ends_at": sub.trial_ends_at.isoformat() if sub.trial_ends_at else None,
                 "current_period_start": sub.current_period_start.isoformat() if sub.current_period_start else None,
                 "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
@@ -576,6 +586,7 @@ def list_subscriptions_view(
                 "business_name": b.name,
                 "plan_code": pl.code,
                 "event_type": h.event_type,
+                "billing_cycle": h.billing_cycle,
                 "effective_to": h.effective_to.isoformat() if h.effective_to else None,
                 "notes": h.notes,
                 "created_at": h.created_at.isoformat() if h.created_at else None,
@@ -652,12 +663,15 @@ def update_business_subscription(
         raise HTTPException(422, f"Invalid subscription transition from {sub.status.value} to {next_status.value}")
 
     now = _now_naive()
-    prev = {"plan_id": sub.plan_id, "status": sub.status.value} if sub else None
+    prev_cycle = normalize_billing_cycle(getattr(sub, "billing_cycle", None)) if sub else "MONTHLY"
+    next_cycle = normalize_billing_cycle(data.get("billing_cycle")) if data.get("billing_cycle") else prev_cycle
+    prev = {"plan_id": sub.plan_id, "status": sub.status.value, "billing_cycle": prev_cycle} if sub else None
     if not sub:
-        sub = BusinessSubscription(business_id=b.id, plan_id=pl.id, status=next_status, auto_renew=False)
+        sub = BusinessSubscription(business_id=b.id, plan_id=pl.id, status=next_status, billing_cycle=next_cycle, auto_renew=False)
         db.add(sub)
     sub.plan_id = pl.id
     sub.status = next_status
+    sub.billing_cycle = next_cycle
     sub.trial_ends_at = datetime.combine(data["trial_ends_at"], datetime.min.time()) if data.get("trial_ends_at") else None
     sub.current_period_start = datetime.combine(data["current_period_start"], datetime.min.time()) if data.get("current_period_start") else None
     sub.current_period_end = datetime.combine(data["current_period_end"], datetime.min.time()) if data.get("current_period_end") else None
@@ -681,11 +695,12 @@ def update_business_subscription(
             business_id=b.id,
             plan_id=pl.id,
             event_type=f"STATUS_{next_status.value}",
+            billing_cycle=next_cycle,
             effective_from=sub.current_period_start,
             effective_to=sub.grace_ends_at or sub.current_period_end or sub.trial_ends_at,
             payment_reference=str(data["payment_reference"]).strip() if data.get("payment_reference") else None,
             actor_user_id=actor.id,
-            notes=(data.get("notes") or f"Assigned {pl.code} ({next_status.value})").strip(),
+            notes=(data.get("notes") or f"Assigned {pl.code} ({next_status.value}, {next_cycle})").strip(),
         )
     )
     db.commit()
@@ -699,9 +714,9 @@ def update_business_subscription(
         entity_type="SUBSCRIPTION",
         entity_id=sub.id,
         target_business_id=b.id,
-        details=f"Updated {b.name} subscription to {pl.code} ({next_status.value})",
+        details=f"Updated {b.name} subscription to {pl.code} ({next_status.value}, {next_cycle})",
         before_values=prev,
-        after_values={"plan_code": pl.code, "status": next_status.value},
+        after_values={"plan_code": pl.code, "status": next_status.value, "billing_cycle": next_cycle},
         ip_address=ip_address,
         commit=True,
     )

@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import json
 from fastapi import HTTPException
 from sqlalchemy import func
@@ -83,6 +84,23 @@ VALID_STATUS_TRANSITIONS: dict[SubscriptionStatus, set[SubscriptionStatus]] = {
 
 def _now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def normalize_billing_cycle(value: str | None) -> str:
+    raw = (value or "MONTHLY").strip().upper()
+    if raw in ("ANNUAL", "YEARLY"):
+        return "ANNUAL"
+    if raw == "MONTHLY":
+        return "MONTHLY"
+    raise HTTPException(422, f"Invalid billing cycle '{value}'. Supported values: MONTHLY, ANNUAL.")
+
+
+def billing_cycle_days(cycle: str | None) -> int:
+    return 365 if normalize_billing_cycle(cycle) == "ANNUAL" else 30
+
+
+def effective_plan_price(plan: SubscriptionPlan, cycle: str | None) -> Decimal:
+    return Decimal(str(plan.price_inr_yearly or 0)) if normalize_billing_cycle(cycle) == "ANNUAL" else Decimal(str(plan.price_inr_monthly or 0))
 
 
 def parse_features(raw: str | None) -> dict[str, bool]:
@@ -489,9 +507,45 @@ def build_subscription_overview(
     if plan.max_storage_mb and usage["storage_mb"] >= plan.max_storage_mb:
         warnings.append(f"Storage limit reached ({usage['storage_mb']}/{plan.max_storage_mb} MB).")
 
+    cycle = normalize_billing_cycle(getattr(sub, "billing_cycle", None))
+    active_plans = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.active.is_(True))
+        .order_by(SubscriptionPlan.price_inr_monthly.asc(), SubscriptionPlan.id.asc())
+        .all()
+    )
+    available_plans = []
+    for pl in active_plans:
+        monthly_price = Decimal(str(pl.price_inr_monthly or 0))
+        yearly_price = Decimal(str(pl.price_inr_yearly or 0))
+        savings_pct = 0
+        if monthly_price > 0 and yearly_price > 0 and yearly_price < (monthly_price * 12):
+            savings_pct = int((((monthly_price * 12) - yearly_price) / (monthly_price * 12) * 100).quantize(Decimal("1")))
+        available_plans.append(
+            {
+                "id": pl.id,
+                "code": pl.code,
+                "name": pl.name,
+                "description": pl.description,
+                "price_inr_monthly": str(pl.price_inr_monthly),
+                "price_inr_yearly": str(pl.price_inr_yearly),
+                "annual_savings_pct": savings_pct,
+                "trial_days": pl.trial_days,
+                "grace_period_days": pl.grace_period_days,
+                "max_users": pl.max_users,
+                "max_invoices_per_month": pl.max_invoices_per_month,
+                "max_customers": pl.max_customers,
+                "max_products": pl.max_products,
+                "max_storage_mb": pl.max_storage_mb,
+                "features": parse_features(pl.features_json),
+            }
+        )
+
     return {
         "business_id": business.id,
         "status": sub.status.value,
+        "billing_cycle": cycle,
+        "current_rate_inr": str(effective_plan_price(plan, cycle)),
         "plan": {
             "id": plan.id,
             "code": plan.code,
@@ -519,6 +573,7 @@ def build_subscription_overview(
         },
         "features": parse_features(plan.features_json),
         "warnings": warnings,
+        "available_plans": available_plans,
         "billing": get_billing_readiness_status(),
         "upgrade_contact_email": get_settings().support_email,
     }
@@ -589,6 +644,7 @@ def transition_business_subscription(
     business_id: int,
     action: str,
     plan_code: str | None = None,
+    billing_cycle: str | None = None,
     trial_days: int | None = None,
     period_days: int | None = None,
     grace_days: int | None = None,
@@ -609,6 +665,8 @@ def transition_business_subscription(
 
     now = _now_naive()
     prev_status = sub.status
+    prev_cycle = normalize_billing_cycle(getattr(sub, "billing_cycle", None))
+    next_cycle = normalize_billing_cycle(billing_cycle) if billing_cycle else prev_cycle
     action_clean = action.strip().lower()
 
     if action_clean == "extend_trial":
@@ -637,7 +695,7 @@ def transition_business_subscription(
         next_status = SubscriptionStatus.ACTIVE
         if next_status not in VALID_STATUS_TRANSITIONS[prev_status]:
             raise HTTPException(422, f"Invalid transition {prev_status.value} -> {next_status.value}")
-        days = max(1, int(period_days or 30))
+        days = max(1, int(period_days or billing_cycle_days(next_cycle)))
         start_from = sub.current_period_end if (action_clean == "renew" and sub.current_period_end and sub.current_period_end > now) else now
         sub.status = SubscriptionStatus.ACTIVE
         sub.current_period_start = sub.current_period_start or now
@@ -677,6 +735,7 @@ def transition_business_subscription(
         raise HTTPException(422, f"Unsupported subscription lifecycle action: {action}")
 
     sub.plan_id = target_plan.id
+    sub.billing_cycle = next_cycle
     if notes:
         sub.notes = notes.strip()
     db.flush()
@@ -686,11 +745,12 @@ def transition_business_subscription(
             business_id=b.id,
             plan_id=target_plan.id,
             event_type=f"ACTION_{action_clean.upper()}",
+            billing_cycle=next_cycle,
             effective_from=sub.current_period_start,
             effective_to=sub.grace_ends_at or sub.current_period_end or sub.trial_ends_at,
             payment_reference=payment_reference.strip() if payment_reference else None,
             actor_user_id=actor.id,
-            notes=(notes or f"{prev_status.value} -> {sub.status.value} ({action_clean})").strip(),
+            notes=(notes or f"{prev_status.value} -> {sub.status.value} ({action_clean}, {next_cycle})").strip(),
         )
     )
     db.commit()
@@ -704,9 +764,9 @@ def transition_business_subscription(
         entity_type="SUBSCRIPTION",
         entity_id=sub.id,
         target_business_id=b.id,
-        details=f"{b.name}: {action_clean} ({prev_status.value} -> {sub.status.value}, plan={target_plan.code})",
-        before_values={"status": prev_status.value, "plan_code": cur_plan.code},
-        after_values={"status": sub.status.value, "plan_code": target_plan.code, "notes": notes},
+        details=f"{b.name}: {action_clean} ({prev_status.value} -> {sub.status.value}, plan={target_plan.code}, cycle={next_cycle})",
+        before_values={"status": prev_status.value, "plan_code": cur_plan.code, "billing_cycle": prev_cycle},
+        after_values={"status": sub.status.value, "plan_code": target_plan.code, "billing_cycle": next_cycle, "notes": notes},
         ip_address=ip_address,
         commit=True,
     )
