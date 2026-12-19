@@ -494,3 +494,71 @@ def test_monthly_and_annual_billing_cycles(sub_ctx):
     )
     assert upd.status_code == 200, upd.text
     assert client.get("/api/subscription/me", headers=h_b).json()["billing_cycle"] == "MONTHLY"
+
+
+def test_legacy_plan_hidden_and_payment_request_approval_flow(sub_ctx):
+    client, _, _, ids, _ = sub_ctx
+    h_dev = _auth(client, "dev@jobills.in", "DevPass123!")
+    h_b = _auth(client, "owner-b@acme.com", "OwnerBPass123!")
+
+    # FREE_LEGACY must never appear in customer-facing available_plans
+    me_before = client.get("/api/subscription/me", headers=h_b).json()
+    plan_codes = [p["code"] for p in me_before["available_plans"]]
+    assert "FREE_LEGACY" not in plan_codes
+    assert "STARTER_TEST" in plan_codes
+
+    # Directly requesting FREE_LEGACY via API is rejected
+    bad_leg = client.post(
+        "/api/subscription/request-plan",
+        headers=h_b,
+        json={"plan_code": "FREE_LEGACY", "billing_cycle": "ANNUAL", "payment_mode": "UPI", "payment_reference": "UTR-999"},
+    )
+    assert bad_leg.status_code == 404
+
+    # Business B chooses STARTER_TEST Annually and submits payment reference (stays TRIALING until Developer approves)
+    req_res = client.post(
+        "/api/subscription/request-plan",
+        headers=h_b,
+        json={
+            "plan_code": "STARTER_TEST",
+            "billing_cycle": "ANNUAL",
+            "payment_mode": "UPI",
+            "payment_reference": "UTR-432109876",
+            "notes": "Paid via GPay",
+        },
+    )
+    assert req_res.status_code == 200, req_res.text
+    req_id = req_res.json()["id"]
+    assert req_res.json()["status"] == "PENDING"
+    assert req_res.json()["amount_inr"] == "9999.00"
+
+    # Duplicate pending request blocked
+    dup = client.post(
+        "/api/subscription/request-plan",
+        headers=h_b,
+        json={"plan_code": "STARTER_TEST", "billing_cycle": "MONTHLY", "payment_mode": "UPI", "payment_reference": "UTR-DUP"},
+    )
+    assert dup.status_code == 409
+
+    # Still TRIALING until Developer verifies payment; pending_request shown to Admin
+    me_pending = client.get("/api/subscription/me", headers=h_b).json()
+    assert me_pending["status"] == "TRIALING"
+    assert me_pending["pending_request"]["payment_reference"] == "UTR-432109876"
+
+    # Developer sees request in /api/developer/subscriptions and approves it -> activates ANNUAL plan for 365 days
+    dev_view = client.get("/api/developer/subscriptions", headers=h_dev).json()
+    assert any(r["id"] == req_id and r["status"] == "PENDING" for r in dev_view["payment_requests"])
+
+    rev = client.post(
+        f"/api/developer/subscription-requests/{req_id}/review",
+        headers=h_dev,
+        json={"decision": "APPROVE", "review_notes": "Verified in bank statement"},
+    )
+    assert rev.status_code == 200, rev.text
+    assert rev.json()["status"] == "APPROVED"
+
+    me_after = client.get("/api/subscription/me", headers=h_b).json()
+    assert me_after["status"] == "ACTIVE"
+    assert me_after["billing_cycle"] == "ANNUAL"
+    assert me_after["pending_request"] is None
+    assert me_after["dates"]["days_remaining"] >= 364
