@@ -442,11 +442,11 @@ def test_custom_overdue_alert_days_setting_and_notification(p8_ctx):
     ).json()["id"]
     assert client.post(f"/api/invoices/{inv_id}/issue", headers=h).status_code == 200
 
-    # Default threshold is 30 days -> NOT overdue yet (OUTSTANDING_INVOICE)
+    # Default threshold is 30 days -> 15-day-old unpaid invoice must NOT show up as an alert yet
     s_default = client.get("/api/settings/all", headers=h).json()["notifications"]
     assert s_default["overdue_alert_days"] == 30
     alerts_30 = [a for a in client.get("/api/dashboard", headers=h).json()["alerts"] if a["invoice_id"] == inv_id]
-    assert alerts_30 and alerts_30[0]["kind"] == "OUTSTANDING_INVOICE"
+    assert alerts_30 == []
 
     # Set custom threshold to 10 days -> now triggers high-priority OVERDUE_INVOICE
     assert client.put(
