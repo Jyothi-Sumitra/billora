@@ -128,14 +128,19 @@ def _resolve_allocations_and_classify(
     transaction_reference: str | None,
     narration: str | None,
     allocations_in: list[PaymentAllocationIn] | None,
+    allocation_mode: str | None = None,
     existing_voucher: tuple[str, str, SettlementStatus] | None = None,
 ):
     outstanding_before = get_customer_balance(db, business.id, customer.id)
     outstanding_invs = get_outstanding_invoices(db, business.id, customer.id, lock=True)
     inv_map = {row["id"]: row for row in outstanding_invs}
 
+    mode_upper = (allocation_mode or "").strip().upper()
     resolved_allocations: list[tuple[Invoice, Decimal]] = []
-    if allocations_in:
+    if mode_upper == "UNALLOCATED":
+        # User explicitly chose not to allocate to any invoice
+        resolved_allocations = []
+    elif allocations_in:
         total_req = Decimal("0.00")
         seen_ids: set[int] = set()
         for item in allocations_in:
@@ -147,7 +152,10 @@ def _resolve_allocations_and_classify(
                 raise HTTPException(422, "Allocation amount must be positive")
             row = inv_map.get(item.invoice_id)
             if not row:
-                raise HTTPException(422, f"Invoice {item.invoice_id} is not an outstanding issued invoice for this customer")
+                raise HTTPException(
+                    422,
+                    f"Invoice {item.invoice_id} is not an eligible outstanding issued invoice for this customer and business",
+                )
             if alloc_amt > row["remaining_balance"]:
                 raise HTTPException(
                     422,
@@ -157,6 +165,9 @@ def _resolve_allocations_and_classify(
             resolved_allocations.append((row["invoice"], alloc_amt))
         if total_req > amt:
             raise HTTPException(422, "Total allocated amount cannot exceed amount received")
+    elif mode_upper == "EXPLICIT":
+        # Explicit mode with empty selections must NOT silently allocate via FIFO
+        resolved_allocations = []
     elif outstanding_before > Decimal("0.00") and outstanding_invs:
         budget = min(amt, outstanding_before)
         for row in outstanding_invs:
@@ -322,6 +333,7 @@ def _record_payment_locked(db: Session, business: Business, data: PaymentIn, use
         transaction_reference=data.transaction_reference.strip() if data.transaction_reference else None,
         narration=data.narration.strip() if data.narration else None,
         allocations_in=data.allocations,
+        allocation_mode=getattr(data, "allocation_mode", None),
     )
 
     receipt = PaymentReceipt(
@@ -437,6 +449,7 @@ def update_payment(
             transaction_reference=data.transaction_reference.strip() if data.transaction_reference else None,
             narration=data.narration.strip() if data.narration else None,
             allocations_in=data.allocations,
+            allocation_mode=getattr(data, "allocation_mode", None),
             existing_voucher=old_voucher,
         )
 

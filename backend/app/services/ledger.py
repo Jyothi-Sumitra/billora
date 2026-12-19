@@ -10,8 +10,11 @@ from app.models import (
     Customer,
     CustomerTransaction,
     FinancialAdjustment,
+    Invoice,
     InvoiceItem,
     OpeningBalance,
+    PaymentAllocation,
+    PaymentReceipt,
     TransactionEntryType,
     User,
     VoucherSeriesKind,
@@ -318,6 +321,36 @@ def get_customer_ledger(
                 }
             )
 
+    pmt_ids = list({r.payment_receipt_id for r in rows if r.payment_receipt_id})
+    allocs_by_pmt: dict[int, list[dict]] = {}
+    pmt_meta: dict[int, PaymentReceipt] = {}
+    if pmt_ids:
+        pmt_rows = (
+            db.query(PaymentReceipt)
+            .filter(PaymentReceipt.business_id == business_id, PaymentReceipt.id.in_(pmt_ids))
+            .all()
+        )
+        pmt_meta = {p.id: p for p in pmt_rows}
+        alloc_rows = (
+            db.query(PaymentAllocation, Invoice)
+            .join(Invoice, PaymentAllocation.invoice_id == Invoice.id)
+            .filter(
+                PaymentAllocation.business_id == business_id,
+                PaymentAllocation.payment_receipt_id.in_(pmt_ids),
+            )
+            .order_by(Invoice.issue_date.asc(), Invoice.id.asc())
+            .all()
+        )
+        for alloc, inv in alloc_rows:
+            allocs_by_pmt.setdefault(alloc.payment_receipt_id, []).append(
+                {
+                    "invoice_id": inv.id,
+                    "invoice_number": inv.number or f"#{inv.id}",
+                    "voucher_type": inv.voucher_type or "INV",
+                    "allocated_amount": str(money(alloc.allocated_amount)),
+                }
+            )
+
     items = []
     for r in rows:
         rb = money(Decimal(str(r.running_balance)))
@@ -325,6 +358,20 @@ def get_customer_ledger(
         inv_line_items = items_by_inv.get(r.invoice_id, []) if etype == "INVOICE" and r.invoice_id else []
         particulars = inv_line_items[0]["description"] if inv_line_items else r.narration
         extra_items = inv_line_items[1:] if len(inv_line_items) > 1 else []
+        linked_allocs = (
+            allocs_by_pmt.get(r.payment_receipt_id, [])
+            if r.payment_receipt_id and etype == "PAYMENT"
+            else []
+        )
+        pmt_obj = pmt_meta.get(r.payment_receipt_id) if r.payment_receipt_id else None
+        if etype == "PAYMENT" and linked_allocs:
+            allocation_label = "Allocated Payment"
+        elif etype == "ADVANCE" or r.voucher_type == "ADV":
+            allocation_label = "Customer Advance"
+        elif etype == "PAYMENT" and Decimal(str(r.credit_amount)) > Decimal("0.00"):
+            allocation_label = "Unallocated Credit"
+        else:
+            allocation_label = None
         items.append(
             {
                 "id": r.id,
@@ -344,6 +391,10 @@ def get_customer_ledger(
                 "source_id": r.source_id,
                 "invoice_id": r.invoice_id,
                 "payment_receipt_id": r.payment_receipt_id,
+                "allocations": linked_allocs,
+                "allocation_label": allocation_label,
+                "payment_mode": pmt_obj.payment_mode.value if (pmt_obj and hasattr(pmt_obj.payment_mode, "value")) else (str(pmt_obj.payment_mode) if pmt_obj else None),
+                "payment_status": pmt_obj.status.value if (pmt_obj and hasattr(pmt_obj.status, "value")) else (str(pmt_obj.status) if pmt_obj else None),
             }
         )
 

@@ -171,6 +171,7 @@ class PaymentIn(BaseModel):
     transaction_reference: str | None = Field(default=None, max_length=150)
     narration: str | None = None
     allocations: list[PaymentAllocationIn] | None = None
+    allocation_mode: str | None = Field(default=None, pattern=r"^(EXPLICIT|FIFO|UNALLOCATED)$")
     idempotency_key: str | None = Field(default=None, max_length=100)
 
 
@@ -182,6 +183,7 @@ class PaymentUpdateIn(BaseModel):
     transaction_reference: str | None = Field(default=None, max_length=150)
     narration: str | None = None
     allocations: list[PaymentAllocationIn] | None = None
+    allocation_mode: str | None = Field(default=None, pattern=r"^(EXPLICIT|FIFO|UNALLOCATED)$")
 
 
 class PaymentPreviewIn(BaseModel):

@@ -3235,15 +3235,34 @@ def invoices(
     rows = iq.order_by(Invoice.issue_date.desc(), Invoice.id.desc()).all()
     inv_ids = [x.id for x in rows]
     paid_map: dict[int, Decimal] = {}
+    allocs_by_inv: dict[int, list[dict]] = {}
     if inv_ids:
-        paid_rows = (
-            db.query(PaymentAllocation.invoice_id, func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))
+        alloc_detail_rows = (
+            db.query(PaymentAllocation, PaymentReceipt)
             .join(PaymentReceipt, PaymentAllocation.payment_receipt_id == PaymentReceipt.id)
-            .filter(PaymentAllocation.invoice_id.in_(inv_ids), PaymentReceipt.status == PaymentStatus.RECORDED)
-            .group_by(PaymentAllocation.invoice_id)
+            .filter(
+                PaymentAllocation.business_id == b.id,
+                PaymentAllocation.invoice_id.in_(inv_ids),
+                PaymentReceipt.status == PaymentStatus.RECORDED,
+            )
+            .order_by(PaymentReceipt.receipt_date.asc(), PaymentReceipt.id.asc())
             .all()
         )
-        paid_map = {iid: money(Decimal(str(amt))) for iid, amt in paid_rows}
+        for alloc, rcpt in alloc_detail_rows:
+            a_amt = money(Decimal(str(alloc.allocated_amount)))
+            paid_map[alloc.invoice_id] = money(paid_map.get(alloc.invoice_id, Decimal("0.00")) + a_amt)
+            allocs_by_inv.setdefault(alloc.invoice_id, []).append(
+                {
+                    "payment_receipt_id": rcpt.id,
+                    "receipt_date": rcpt.receipt_date.isoformat(),
+                    "voucher_type": rcpt.voucher_type,
+                    "voucher_number": rcpt.voucher_number,
+                    "payment_mode": rcpt.payment_mode.value if hasattr(rcpt.payment_mode, "value") else str(rcpt.payment_mode),
+                    "transaction_reference": rcpt.transaction_reference,
+                    "allocated_amount": str(a_amt),
+                    "receipt_amount": str(money(rcpt.amount)),
+                }
+            )
     cust_names = {c.id: c.company_name for c in db.query(Customer).filter_by(business_id=b.id).all()}
 
     status_filter = (payment_status or "ALL").strip().upper()
@@ -3298,6 +3317,7 @@ def invoices(
                 "total": total,
                 "paid_amount": paid,
                 "remaining_balance": remaining,
+                "allocated_payments": allocs_by_inv.get(x.id, []),
             }
         )
     return result
@@ -3312,6 +3332,32 @@ def invoice_detail(
     inv = db.query(Invoice).filter_by(id=invoice_id, business_id=ctx.business.id).first()
     if not inv:
         raise HTTPException(404, "Invoice not found")
+    alloc_detail_rows = (
+        db.query(PaymentAllocation, PaymentReceipt)
+        .join(PaymentReceipt, PaymentAllocation.payment_receipt_id == PaymentReceipt.id)
+        .filter(
+            PaymentAllocation.business_id == ctx.business.id,
+            PaymentAllocation.invoice_id == inv.id,
+            PaymentReceipt.status == PaymentStatus.RECORDED,
+        )
+        .order_by(PaymentReceipt.receipt_date.asc(), PaymentReceipt.id.asc())
+        .all()
+    )
+    allocated_payments = [
+        {
+            "payment_receipt_id": rcpt.id,
+            "receipt_date": rcpt.receipt_date.isoformat(),
+            "voucher_type": rcpt.voucher_type,
+            "voucher_number": rcpt.voucher_number,
+            "payment_mode": rcpt.payment_mode.value if hasattr(rcpt.payment_mode, "value") else str(rcpt.payment_mode),
+            "transaction_reference": rcpt.transaction_reference,
+            "allocated_amount": str(money(alloc.allocated_amount)),
+            "receipt_amount": str(money(rcpt.amount)),
+        }
+        for alloc, rcpt in alloc_detail_rows
+    ]
+    paid_total = money(sum((money(a.allocated_amount) for a, _ in alloc_detail_rows), Decimal("0.00")))
+    remaining_bal = money(max(Decimal("0.00"), money(inv.grand_total) - paid_total))
     return {
         "id": inv.id,
         "number": inv.number,
@@ -3330,6 +3376,9 @@ def invoice_detail(
         "sgst_total": str(inv.sgst_total),
         "igst_total": str(inv.igst_total),
         "grand_total": str(inv.grand_total),
+        "paid_amount": str(paid_total),
+        "remaining_balance": str(remaining_bal),
+        "allocated_payments": allocated_payments,
         "cancellation_reason": inv.cancellation_reason,
         "items": [
             {
