@@ -544,6 +544,19 @@ class SubscriptionTransitionIn(BaseModel):
     payment_reference: str | None = Field(default=None, max_length=120)
 
 
+class SubscriptionPlanRequestIn(BaseModel):
+    plan_code: str = Field(min_length=2, max_length=40)
+    billing_cycle: str = Field(default="MONTHLY", pattern=r"^(MONTHLY|ANNUAL|YEARLY)$")
+    payment_mode: str = Field(default="UPI", pattern=r"^(UPI|BANK_TRANSFER|CHEQUE|OTHER)$")
+    payment_reference: str = Field(min_length=3, max_length=120)
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class SubscriptionPaymentReviewIn(BaseModel):
+    decision: str = Field(pattern=r"^(APPROVE|REJECT)$")
+    review_notes: str | None = Field(default=None, max_length=500)
+
+
 class PlatformSettingsIn(BaseModel):
     registration_enabled: bool | None = None
     google_signin_enabled: bool | None = None

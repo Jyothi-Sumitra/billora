@@ -810,3 +810,26 @@ class SubscriptionHistory(Base):
     actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class SubscriptionPaymentRequest(Base):
+    """Business Admin plan selection & manual payment submission awaiting Developer verification."""
+
+    __tablename__ = "subscription_payment_requests"
+    __table_args__ = (
+        Index("ix_sub_pay_req_biz_status", "business_id", "status"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), index=True)
+    requested_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"))
+    billing_cycle: Mapped[str] = mapped_column(String(20), default="MONTHLY")
+    amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    payment_mode: Mapped[str] = mapped_column(String(30), default="UPI")
+    payment_reference: Mapped[str] = mapped_column(String(120))
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="PENDING", index=True)
+    reviewed_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

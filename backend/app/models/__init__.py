@@ -32,6 +32,7 @@ from .models import (
     SettlementStatus,
     SubscriptionHistory,
     SubscriptionNotificationLog,
+    SubscriptionPaymentRequest,
     SubscriptionPlan,
     SubscriptionStatus,
     SupportAccessSession,
