@@ -1,6 +1,8 @@
+import base64
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from urllib.parse import urlencode
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -830,6 +832,103 @@ def process_all_subscriptions_lifecycle(db: Session, platform_db: Session, actor
         commit=True,
     )
     return {"evaluated": evaluated, "transitioned": transitioned}
+
+
+def _generate_upi_qr_svg_data_url(upi_link: str) -> str:
+    """Generate a crisp scannable SVG QR data URL using reportlab (zero extra dependencies)."""
+    from reportlab.graphics import renderSVG
+    from reportlab.graphics.barcode import qr
+    from reportlab.graphics.shapes import Drawing
+
+    widget = qr.QrCodeWidget(upi_link)
+    x1, y1, x2, y2 = widget.getBounds()
+    w = x2 - x1
+    h = y2 - y1
+    size = 200
+    drawing = Drawing(size, size, transform=[size / w, 0, 0, size / h, -x1 * (size / w), -y1 * (size / h)])
+    drawing.add(widget)
+    svg_raw = renderSVG.drawToString(drawing)
+    svg_bytes = svg_raw.encode("utf-8") if isinstance(svg_raw, str) else svg_raw
+    b64 = base64.b64encode(svg_bytes).decode("ascii")
+    return f"data:image/svg+xml;base64,{b64}"
+
+
+def build_upi_payment_intent(
+    db: Session,
+    platform_db: Session,
+    business: Business,
+    plan_code: str,
+    billing_cycle: str,
+) -> dict:
+    """Build direct UPI intent links (GPay, PhonePe, Paytm, generic) and dynamic QR for a public plan."""
+    from app.models import PlatformConfig
+
+    pl = db.query(SubscriptionPlan).filter_by(code=plan_code.strip().upper(), active=True).first()
+    if not pl or is_legacy_plan(pl):
+        raise HTTPException(404, "Selected subscription plan is not available.")
+
+    cycle = normalize_billing_cycle(billing_cycle)
+    amount = effective_plan_price(pl, cycle)
+    s = get_settings()
+
+    upi_id = (s.platform_upi_id or "").strip()
+    upi_name = (s.platform_upi_name or "Jobills").strip()
+    for key, target in (("payment_upi_id", "id"), ("payment_upi_name", "name")):
+        row = platform_db.get(PlatformConfig, key)
+        if row and row.value_json:
+            try:
+                val = str(json.loads(row.value_json) or "").strip()
+                if val:
+                    if target == "id":
+                        upi_id = val
+                    else:
+                        upi_name = val
+            except Exception:
+                pass
+
+    note = f"Jobills {pl.code} {cycle} B{business.id}"[:40]
+    if not upi_id:
+        return {
+            "configured": False,
+            "upi_id": "",
+            "upi_name": upi_name,
+            "plan_code": pl.code,
+            "plan_name": pl.name,
+            "billing_cycle": cycle,
+            "amount_inr": f"{amount:.2f}",
+            "txn_note": note,
+            "upi_link": None,
+            "gpay_link": None,
+            "phonepe_link": None,
+            "paytm_link": None,
+            "qr_svg_data_url": None,
+        }
+
+    qs = urlencode(
+        {
+            "pa": upi_id,
+            "pn": upi_name,
+            "am": f"{amount:.2f}",
+            "cu": "INR",
+            "tn": note,
+        }
+    )
+    upi_link = f"upi://pay?{qs}"
+    return {
+        "configured": True,
+        "upi_id": upi_id,
+        "upi_name": upi_name,
+        "plan_code": pl.code,
+        "plan_name": pl.name,
+        "billing_cycle": cycle,
+        "amount_inr": f"{amount:.2f}",
+        "txn_note": note,
+        "upi_link": upi_link,
+        "gpay_link": f"tez://upi/pay?{qs}",
+        "phonepe_link": f"phonepe://pay?{qs}",
+        "paytm_link": f"paytmmp://pay?{qs}",
+        "qr_svg_data_url": _generate_upi_qr_svg_data_url(upi_link),
+    }
 
 
 def submit_plan_payment_request(

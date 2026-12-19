@@ -194,6 +194,7 @@ from app.services.platform_ops import (
 )
 from app.services.subscriptions import (
     build_subscription_overview,
+    build_upi_payment_intent,
     enforce_entitlement,
     get_business_usage,
     process_all_subscriptions_lifecycle,
@@ -2619,6 +2620,23 @@ def get_my_subscription(
     platform_db: Session = Depends(get_platform_db),
 ):
     return build_subscription_overview(db, platform_db, ctx.business)
+
+
+@app.get("/api/subscription/upi-intent")
+def get_subscription_upi_intent(
+    plan_code: str = Query(min_length=2, max_length=40),
+    billing_cycle: str = Query(default="MONTHLY", pattern=r"^(MONTHLY|ANNUAL|YEARLY)$"),
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return build_upi_payment_intent(
+        db=db,
+        platform_db=platform_db,
+        business=ctx.business,
+        plan_code=plan_code,
+        billing_cycle=billing_cycle,
+    )
 
 
 @app.post("/api/subscription/request-plan")
