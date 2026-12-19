@@ -15,7 +15,11 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
   const [outstandingBalance, setOutstandingBalance] = useState('0.00');
   const [outstandingDisplay, setOutstandingDisplay] = useState('0.00');
   const [invoices, setInvoices] = useState<OutstandingInvoice[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Record<number, boolean>>({});
   const [allocations, setAllocations] = useState<Record<number, string>>({});
+  const [allocationMode, setAllocationMode] = useState<'EXPLICIT' | 'FIFO' | 'UNALLOCATED'>('EXPLICIT');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [editingPaymentId, setEditingPaymentId] = useState<number | null>(null);
   const [editingOrigAllocs, setEditingOrigAllocs] = useState<Record<number, number>>({});
@@ -41,7 +45,9 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
       setOutstandingDisplay(data.outstanding_balance_display);
       setInvoices(data.invoices);
       if (!editingPaymentId) {
+        setSelectedIds({});
         setAllocations({});
+        setAllocationMode('EXPLICIT');
       }
     } catch (e) {
       setError((e as Error).message);
@@ -113,12 +119,14 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
       const posData = await api(`/api/customers/${detail.customer_id}/outstanding-invoices`);
       const origMap: Record<number, number> = {};
       const allocMap: Record<number, string> = {};
+      const selMap: Record<number, boolean> = {};
       const existingInvs: OutstandingInvoice[] = [...posData.invoices];
 
       for (const a of detail.allocations || []) {
         const val = Number(a.allocated_amount);
         origMap[a.invoice_id] = val;
         allocMap[a.invoice_id] = val.toFixed(2);
+        selMap[a.invoice_id] = true;
         if (!existingInvs.some((inv) => inv.id === a.invoice_id)) {
           existingInvs.push({
             id: a.invoice_id,
@@ -139,7 +147,9 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
       setInvoices(existingInvs);
       setEditingPaymentId(detail.id);
       setEditingOrigAllocs(origMap);
+      setSelectedIds(selMap);
       setAllocations(allocMap);
+      setAllocationMode('EXPLICIT');
       setReceiptDate(detail.receipt_date);
       setAmount(detail.amount);
       setPaymentMode(detail.payment_mode);
@@ -155,26 +165,87 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
   const cancelEdit = () => {
     setEditingPaymentId(null);
     setEditingOrigAllocs({});
+    setSelectedIds({});
     setAmount('');
     setTxRef('');
     setNarration('');
     setAllocations({});
+    setAllocationMode('EXPLICIT');
+    setConfirmOpen(false);
     if (customerId) void loadCustomerPosition(customerId);
+  };
+
+  const getMaxAllocFor = (inv: OutstandingInvoice) =>
+    Number((Number(inv.remaining_balance) + (editingOrigAllocs[inv.id] || 0)).toFixed(2));
+
+  const selectedInvoiceList = invoices.filter((inv) => selectedIds[inv.id] && Number(allocations[inv.id] || 0) > 0);
+  const totalAllocated = Number(
+    Object.entries(allocations)
+      .filter(([id, v]) => selectedIds[Number(id)] && Number(v) > 0)
+      .reduce((acc, [, v]) => acc + Number(v || 0), 0)
+      .toFixed(2),
+  );
+  const amtNum = Number(amount || 0);
+  const unallocatedAmount = Number(Math.max(0, amtNum - totalAllocated).toFixed(2));
+
+  const toggleInvoiceSelection = (inv: OutstandingInvoice, checked: boolean) => {
+    setAllocationMode('EXPLICIT');
+    if (!checked) {
+      setSelectedIds((prev) => ({ ...prev, [inv.id]: false }));
+      setAllocations((prev) => {
+        const next = { ...prev };
+        delete next[inv.id];
+        return next;
+      });
+      return;
+    }
+    const maxForInv = getMaxAllocFor(inv);
+    const otherAllocated = Object.entries(allocations)
+      .filter(([id]) => Number(id) !== inv.id && selectedIds[Number(id)])
+      .reduce((acc, [, v]) => acc + Number(v || 0), 0);
+    const budget = amtNum > 0 ? Math.max(0, amtNum - otherAllocated) : maxForInv;
+    const take = Number(Math.min(maxForInv, budget).toFixed(2));
+    setSelectedIds((prev) => ({ ...prev, [inv.id]: true }));
+    setAllocations((prev) => ({ ...prev, [inv.id]: take > 0 ? take.toFixed(2) : maxForInv.toFixed(2) }));
+  };
+
+  const selectAllEligible = () => {
+    setAllocationMode('EXPLICIT');
+    const nextSel: Record<number, boolean> = {};
+    const nextAlloc: Record<number, string> = {};
+    let budget = amtNum > 0 ? amtNum : Number.POSITIVE_INFINITY;
+    for (const inv of invoices) {
+      const rem = getMaxAllocFor(inv);
+      if (rem <= 0) continue;
+      if (amtNum > 0 && budget <= 0) break;
+      const take = Number(Math.min(rem, budget).toFixed(2));
+      if (take > 0) {
+        nextSel[inv.id] = true;
+        nextAlloc[inv.id] = take.toFixed(2);
+        if (Number.isFinite(budget)) budget = Number((budget - take).toFixed(2));
+      }
+    }
+    setSelectedIds(nextSel);
+    setAllocations(nextAlloc);
   };
 
   const autoFillFifo = () => {
     let budget = Number(amount || 0);
     if (budget <= 0) return;
+    setAllocationMode('FIFO');
+    const nextSel: Record<number, boolean> = {};
     const next: Record<number, string> = {};
     for (const inv of invoices) {
       if (budget <= 0) break;
-      const rem = Number(inv.remaining_balance) + (editingOrigAllocs[inv.id] || 0);
+      const rem = getMaxAllocFor(inv);
       const take = Math.min(budget, rem);
       if (take > 0) {
+        nextSel[inv.id] = true;
         next[inv.id] = take.toFixed(2);
         budget = Number((budget - take).toFixed(2));
       }
     }
+    setSelectedIds(nextSel);
     setAllocations(next);
   };
 
@@ -182,27 +253,51 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
     const out = Number(outstandingBalance);
     if (out <= 0) return;
     setAmount(out.toFixed(2));
+    setAllocationMode('EXPLICIT');
+    const nextSel: Record<number, boolean> = {};
     const next: Record<number, string> = {};
     let budget = out;
     for (const inv of invoices) {
       if (budget <= 0) break;
       const take = Math.min(budget, Number(inv.remaining_balance));
       if (take > 0) {
+        nextSel[inv.id] = true;
         next[inv.id] = take.toFixed(2);
         budget = Number((budget - take).toFixed(2));
       }
     }
+    setSelectedIds(nextSel);
     setAllocations(next);
   };
 
-  const submit = async (e: React.FormEvent) => {
+  const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    setNotice('');
+    setError('');
+    if (!customerId) {
+      setError('Please select a customer.');
+      return;
+    }
+    if (amtNum <= 0) {
+      setError('Amount received must be greater than zero.');
+      return;
+    }
+    if (totalAllocated > amtNum + 0.001) {
+      setError(`Total allocated (₹${totalAllocated.toFixed(2)}) cannot exceed amount received (₹${amtNum.toFixed(2)}).`);
+      return;
+    }
+    setConfirmOpen(true);
+  };
+
+  const executeSavePayment = async () => {
+    setSaving(true);
     setNotice('');
     setError('');
     try {
       const allocList = Object.entries(allocations)
-        .filter(([, v]) => Number(v) > 0)
+        .filter(([invId, v]) => selectedIds[Number(invId)] && Number(v) > 0)
         .map(([invId, v]) => ({ invoice_id: Number(invId), amount: Number(v) }));
+      const effMode = allocList.length > 0 ? allocationMode : (allocationMode === 'FIFO' ? 'FIFO' : 'EXPLICIT');
 
       if (editingPaymentId) {
         const res = await api<PaymentReceipt>(`/api/payments/${editingPaymentId}`, {
@@ -214,7 +309,8 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
             account_name: accountName,
             transaction_reference: txRef || null,
             narration: narration || null,
-            allocations: allocList.length > 0 ? allocList : null,
+            allocations: allocList,
+            allocation_mode: effMode,
           }),
         });
         setNotice(`Payment updated in place (${res.voucher_type} / ${res.voucher_number} · ₹${res.amount}). Party Ledger refreshed.`);
@@ -231,21 +327,28 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
             account_name: accountName,
             transaction_reference: txRef || null,
             narration: narration || null,
-            allocations: allocList.length > 0 ? allocList : null,
+            allocations: allocList,
+            allocation_mode: effMode,
             idempotency_key: `pmt-${customerId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           }),
         });
         setNotice(`Payment recorded as ${res.voucher_type} / ${res.voucher_number} (${res.settlement_status}).`);
       }
 
+      setConfirmOpen(false);
       setAmount('');
       setTxRef('');
       setNarration('');
+      setSelectedIds({});
       setAllocations({});
+      setAllocationMode('EXPLICIT');
       await loadCustomerPosition(customerId);
       await loadPayments(customerId);
     } catch (e) {
       setError((e as Error).message);
+      setConfirmOpen(false);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -369,55 +472,92 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
         )}
 
         <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={{ marginTop: 0 }}>Invoice-Wise Allocation</h2>
-            <button type="button" className="secondary" onClick={autoFillFifo} disabled={invoices.length === 0 || !amount}>
-              Auto-allocate FIFO
-            </button>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <h2 style={{ margin: 0 }}>Invoice-Wise Allocation</h2>
+            <div className="row-gap">
+              <button type="button" className="secondary" onClick={selectAllEligible} disabled={invoices.length === 0}>
+                Select All Eligible
+              </button>
+              <button type="button" className="secondary" onClick={autoFillFifo} disabled={invoices.length === 0 || !amount}>
+                Auto-allocate FIFO
+              </button>
+            </div>
           </div>
+
+          <div className="inv-summary-strip" style={{ marginTop: 12 }}>
+            <span>Selected: <strong>{selectedInvoiceList.length}</strong> invoice(s)</span>
+            <span>Amount Received: <strong>₹ {amtNum.toFixed(2)}</strong></span>
+            <span>Total Allocated: <strong>₹ {totalAllocated.toFixed(2)}</strong></span>
+            <span className={unallocatedAmount > 0 ? 'text-blue' : 'text-green'}>
+              Unallocated: <strong>₹ {unallocatedAmount.toFixed(2)}</strong>
+            </span>
+          </div>
+
           {invoices.length === 0 ? (
             <p>No unpaid issued invoices for this customer. Any receipt will be recorded against opening balance or as customer advance.</p>
           ) : (
-            <table>
-              <thead>
-                <tr>
-                  <th>Invoice</th>
-                  <th>Date</th>
-                  <th className="num">Total</th>
-                  <th className="num">Max Alloc</th>
-                  <th style={{ width: 120 }}>Allocate (₹)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {invoices.map((inv) => {
-                  const maxAlloc = (Number(inv.remaining_balance) + (editingOrigAllocs[inv.id] || 0)).toFixed(2);
-                  return (
-                    <tr key={inv.id}>
-                      <td>
-                        <strong>{inv.number}</strong>
-                        <br /><small>{inv.voucher_type} · FY {inv.financial_year}</small>
-                      </td>
-                      <td>{inv.issue_date}</td>
-                      <td className="num">{inv.grand_total}</td>
-                      <td className="num"><strong>{maxAlloc}</strong></td>
-                      <td>
-                        <input
-                          type="number"
-                          min="0"
-                          max={maxAlloc}
-                          step="0.01"
-                          style={{ margin: 0, padding: 6 }}
-                          value={allocations[inv.id] || ''}
-                          onChange={(e) => setAllocations({ ...allocations, [inv.id]: e.target.value })}
-                          placeholder="0.00"
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: 34 }} />
+                    <th>Invoice &amp; Date</th>
+                    <th className="num">Total</th>
+                    <th className="num">Paid</th>
+                    <th className="num">Remaining</th>
+                    <th style={{ width: 120 }}>Allocate (₹)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invoices.map((inv) => {
+                    const maxAlloc = getMaxAllocFor(inv);
+                    const isChecked = Boolean(selectedIds[inv.id]);
+                    return (
+                      <tr key={inv.id} className={isChecked ? 'ledger-allocated-credit-row' : undefined}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            style={{ width: 16, height: 16, margin: 0 }}
+                            aria-label={`Select invoice ${inv.number}`}
+                            checked={isChecked}
+                            disabled={maxAlloc <= 0}
+                            onChange={(e) => toggleInvoiceSelection(inv, e.target.checked)}
+                          />
+                        </td>
+                        <td>
+                          <strong>{inv.number}</strong>
+                          <br /><small>{inv.issue_date} · {inv.voucher_type}</small>
+                        </td>
+                        <td className="num">{inv.grand_total}</td>
+                        <td className="num">{inv.paid_amount}</td>
+                        <td className="num"><strong>{maxAlloc.toFixed(2)}</strong></td>
+                        <td>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxAlloc}
+                            step="0.01"
+                            style={{ margin: 0, padding: 6 }}
+                            value={allocations[inv.id] || ''}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setAllocationMode('EXPLICIT');
+                              setAllocations({ ...allocations, [inv.id]: v });
+                              setSelectedIds((prev) => ({ ...prev, [inv.id]: Number(v) > 0 }));
+                            }}
+                            placeholder="0.00"
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
+          <small className="muted-note" style={{ display: 'block', marginTop: 10 }}>
+            Check specific invoices to allocate explicitly. Any unallocated portion stays as customer advance/credit and is never assigned to unrelated invoices.
+          </small>
         </div>
       </div>
 
@@ -473,6 +613,47 @@ export function PaymentsPage({ Shell }: { Shell: React.FC<{ children: React.Reac
           </tbody>
         </table>
       </div>
+
+      {confirmOpen && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h2 style={{ marginTop: 0 }}>{editingPaymentId ? 'Confirm Payment Update' : 'Confirm Payment & Allocation'}</h2>
+            <ul className="clean-list" style={{ marginTop: 0 }}>
+              <li><strong>Customer</strong><span>{customers.find((c) => String(c.id) === customerId)?.company_name || '-'}</span></li>
+              <li><strong>Amount Received</strong><span>₹ {amtNum.toFixed(2)}</span></li>
+              <li><strong>Payment Mode</strong><span>{paymentMode} ({accountName})</span></li>
+              <li><strong>Reference</strong><span>{txRef || '-'}</span></li>
+              <li><strong>Total Allocated</strong><span>₹ {totalAllocated.toFixed(2)}</span></li>
+              <li><strong>Unallocated Amount</strong><span>₹ {unallocatedAmount.toFixed(2)}</span></li>
+            </ul>
+            {selectedInvoiceList.length > 0 ? (
+              <div style={{ marginTop: 10 }}>
+                <strong style={{ fontSize: 13 }}>Selected Invoice Allocations:</strong>
+                <ul className="clean-list" style={{ marginTop: 4 }}>
+                  {selectedInvoiceList.map((inv) => (
+                    <li key={`conf-${inv.id}`}>
+                      <span>{inv.number}</span>
+                      <strong>₹ {Number(allocations[inv.id] || 0).toFixed(2)}</strong>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="muted-note" style={{ marginTop: 10 }}>
+                No invoices selected — the entire ₹ {amtNum.toFixed(2)} will remain unallocated as customer credit/advance.
+              </p>
+            )}
+            <div className="row-gap" style={{ marginTop: 14 }}>
+              <button type="button" className="primary" disabled={saving} onClick={() => void executeSavePayment()}>
+                {saving ? 'Saving...' : editingPaymentId ? 'Confirm & Update Payment' : 'Confirm & Save Payment'}
+              </button>
+              <button type="button" className="secondary" disabled={saving} onClick={() => setConfirmOpen(false)}>
+                Back to Edit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {reverseModalPmt && (
         <div className="modal-backdrop">

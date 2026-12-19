@@ -510,83 +510,156 @@ export function CustomerAccountsPage({
                   </tr>
                 )}
 
-                {ledger.transactions.map((t) => {
-                  const isSettlement = t.voucher_type === 'BR' || t.voucher_type === 'CR';
-                  const isAdvance = t.voucher_type === 'ADV';
-                  const hasCredit = Number(t.credit_amount) > 0;
-                  return (
-                    <React.Fragment key={t.id}>
-                      <tr>
-                        <td>{t.transaction_date}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              isSettlement ? 'badge-settlement' : isAdvance ? 'badge-advance' : hasCredit ? 'badge-partial' : 'badge-invoice'
-                            }`}
-                          >
-                            {t.voucher_type}
-                          </span>
-                        </td>
-                        <td>{t.voucher_number}</td>
-                        <td>
-                          {t.particulars}
-                          {t.first_item_qty && <span style={{ color: '#64748b', fontSize: 12 }}> · Qty: {t.first_item_qty}</span>}
-                        </td>
-                        <td className="num">{Number(t.debit_amount) > 0 ? t.debit_amount : ''}</td>
-                        <td className={`num ${hasCredit ? (isSettlement ? 'credit-highlight' : 'bal-cr') : ''}`}>
-                          {hasCredit ? t.credit_amount : ''}
-                        </td>
-                        <td className={`num ${balanceTone(t.running_balance)}`}>{t.running_balance_display}</td>
-                        <td className="no-print">
-                          {t.invoice_id && (
-                            <button
-                              className="link-btn"
-                              title="Open linked invoice PDF"
-                              onClick={() => openAuthBlob(`/api/invoices/${t.invoice_id}/pdf`)}
+                {(() => {
+                  const PALETTE_SIZE = 8;
+                  const pmtGroupIdx: Record<number, number> = {};
+                  const invGroups: Record<number, Array<{ idx: number; label: string }>> = {};
+                  let nextIdx = 0;
+
+                  for (const row of ledger.transactions) {
+                    const rowAllocs = row.allocations || [];
+                    if (Number(row.credit_amount) > 0 && row.payment_receipt_id && rowAllocs.length > 0) {
+                      if (pmtGroupIdx[row.payment_receipt_id] === undefined) {
+                        pmtGroupIdx[row.payment_receipt_id] = nextIdx % PALETTE_SIZE;
+                        nextIdx += 1;
+                      }
+                      const gIdx = pmtGroupIdx[row.payment_receipt_id];
+                      const pmtLabel = `${row.voucher_type}/${row.voucher_number}`;
+                      for (const a of rowAllocs) {
+                        invGroups[a.invoice_id] = invGroups[a.invoice_id] || [];
+                        if (!invGroups[a.invoice_id].some((g) => g.label === pmtLabel)) {
+                          invGroups[a.invoice_id].push({ idx: gIdx, label: pmtLabel });
+                        }
+                      }
+                    }
+                  }
+
+                  return ledger.transactions.map((t) => {
+                    const isSettlement = t.voucher_type === 'BR' || t.voucher_type === 'CR';
+                    const isAdvance = t.voucher_type === 'ADV';
+                    const hasCredit = Number(t.credit_amount) > 0;
+                    const linkedAllocs = t.allocations || [];
+                    const isAllocatedPayment = hasCredit && linkedAllocs.length > 0;
+                    const pmtIdx = t.payment_receipt_id ? pmtGroupIdx[t.payment_receipt_id] : undefined;
+                    const linkedInvGroups = t.entry_type === 'INVOICE' && t.invoice_id ? (invGroups[t.invoice_id] || []) : [];
+
+                    const groupTooltip = isAllocatedPayment
+                      ? `Payment group ${t.voucher_type}/${t.voucher_number}`
+                      : linkedInvGroups.length > 0
+                        ? `Paid by: ${linkedInvGroups.map((g) => g.label).join(', ')}`
+                        : undefined;
+
+                    return (
+                      <React.Fragment key={t.id}>
+                        <tr title={groupTooltip}>
+                          <td>{t.transaction_date}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                isSettlement ? 'badge-settlement' : isAdvance ? 'badge-advance' : hasCredit ? 'badge-partial' : 'badge-invoice'
+                              }`}
                             >
-                              <FileText size={14} /> Invoice
-                            </button>
-                          )}
-                          {t.payment_receipt_id && (
-                            <span className="row-gap">
+                              {t.voucher_type}
+                            </span>
+                            {t.allocation_label && (
+                              <div style={{ marginTop: 4 }}>
+                                <span className={`badge ${isAllocatedPayment ? 'badge-invoice' : isAdvance ? 'badge-advance' : 'badge-muted'}`} style={{ fontSize: 10.5 }}>
+                                  {t.allocation_label}
+                                </span>
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            {linkedInvGroups.length > 0 && (
+                              <span style={{ marginRight: 2 }} title={groupTooltip}>
+                                {linkedInvGroups.map((g) => (
+                                  <span key={`${t.id}-dot-${g.label}`} className={`pay-grp-dot pay-grp-${g.idx}`} />
+                                ))}
+                              </span>
+                            )}
+                            {t.voucher_number}
+                          </td>
+                          <td>
+                            {t.particulars}
+                            {t.first_item_qty && <span style={{ color: '#64748b', fontSize: 12 }}> · Qty: {t.first_item_qty}</span>}
+                            {linkedInvGroups.length > 0 && (
+                              <div style={{ fontSize: 11, color: '#475569', marginTop: 3 }}>
+                                Paid by: <strong>{linkedInvGroups.map((g) => g.label).join(', ')}</strong>
+                              </div>
+                            )}
+                            {isAllocatedPayment && (
+                              <div className="ledger-alloc-chips">
+                                <span style={{ fontSize: 11.5, fontWeight: 600 }}>Linked invoices:</span>
+                                {linkedAllocs.map((a) => (
+                                  <button
+                                    key={`${t.id}-alloc-${a.invoice_id}`}
+                                    type="button"
+                                    className={`alloc-chip no-print ${pmtIdx !== undefined ? `pay-grp-${pmtIdx}` : ''}`}
+                                    title={`Open invoice ${a.invoice_number}`}
+                                    onClick={() => openAuthBlob(`/api/invoices/${a.invoice_id}/pdf`)}
+                                  >
+                                    {a.invoice_number}: ₹{Number(a.allocated_amount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="num">{Number(t.debit_amount) > 0 ? t.debit_amount : ''}</td>
+                          <td className={`num ${hasCredit ? (isSettlement ? 'credit-highlight' : 'bal-cr') : ''}`}>
+                            {hasCredit ? t.credit_amount : ''}
+                          </td>
+                          <td className={`num ${balanceTone(t.running_balance)}`}>{t.running_balance_display}</td>
+                          <td className="no-print">
+                            {t.invoice_id && (
                               <button
                                 className="link-btn"
-                                title="Open linked payment receipt"
-                                onClick={() => openReceipt(t.payment_receipt_id!)}
+                                title="Open linked invoice PDF"
+                                onClick={() => openAuthBlob(`/api/invoices/${t.invoice_id}/pdf`)}
                               >
-                                <Receipt size={14} /> Receipt
+                                <FileText size={14} /> Invoice
                               </button>
-                              {t.entry_type !== 'REVERSAL' && hasPermission('payments.reverse') && (
+                            )}
+                            {t.payment_receipt_id && (
+                              <span className="row-gap">
                                 <button
                                   className="link-btn"
-                                  title="Edit credit/payment directly in ledger"
-                                  onClick={() => openEditPayment(t.payment_receipt_id!)}
+                                  title="Open linked payment receipt"
+                                  onClick={() => openReceipt(t.payment_receipt_id!)}
                                 >
-                                  Edit
+                                  <Receipt size={14} /> Receipt
                                 </button>
-                              )}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                      {(t.extra_items || []).map((ex, idx) => (
-                        <tr key={`${t.id}-item-${idx}`} className="sub-item-row">
-                          <td />
-                          <td />
-                          <td style={{ color: '#64748b' }}>{t.voucher_number}</td>
-                          <td>
-                            {ex.description}
-                            <span style={{ color: '#64748b', fontSize: 12 }}> · Qty: {ex.quantity}</span>
+                                {t.entry_type !== 'REVERSAL' && hasPermission('payments.reverse') && (
+                                  <button
+                                    className="link-btn"
+                                    title="Edit credit/payment directly in ledger"
+                                    onClick={() => openEditPayment(t.payment_receipt_id!)}
+                                  >
+                                    Edit
+                                  </button>
+                                )}
+                              </span>
+                            )}
                           </td>
-                          <td className="num" />
-                          <td className="num" />
-                          <td className="num" />
-                          <td className="no-print" />
                         </tr>
-                      ))}
-                    </React.Fragment>
-                  );
-                })}
+                        {(t.extra_items || []).map((ex, idx) => (
+                          <tr key={`${t.id}-item-${idx}`} className="sub-item-row">
+                            <td />
+                            <td />
+                            <td style={{ color: '#64748b' }}>{t.voucher_number}</td>
+                            <td>
+                              {ex.description}
+                              <span style={{ color: '#64748b', fontSize: 12 }}> · Qty: {ex.quantity}</span>
+                            </td>
+                            <td className="num" />
+                            <td className="num" />
+                            <td className="num" />
+                            <td className="no-print" />
+                          </tr>
+                        ))}
+                      </React.Fragment>
+                    );
+                  });
+                })()}
               </tbody>
               <tfoot>
                 <tr className="totals-row">

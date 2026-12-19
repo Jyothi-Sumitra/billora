@@ -61,6 +61,15 @@ export interface LedgerTransaction {
   source_id: number;
   invoice_id?: number | null;
   payment_receipt_id?: number | null;
+  allocations?: {
+    invoice_id: number;
+    invoice_number: string;
+    voucher_type: string;
+    allocated_amount: string;
+  }[];
+  allocation_label?: string | null;
+  payment_mode?: string | null;
+  payment_status?: string | null;
 }
 
 export interface CustomerLedgerResponse {

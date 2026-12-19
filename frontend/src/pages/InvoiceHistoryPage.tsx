@@ -5,6 +5,17 @@ import { api, openAuthBlob } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Customer, FinancialYearOption } from '../types';
 
+interface InvoicePaymentLink {
+  payment_receipt_id: number;
+  receipt_date: string;
+  voucher_type: string;
+  voucher_number: string;
+  payment_mode: string;
+  transaction_reference?: string | null;
+  allocated_amount: string;
+  receipt_amount: string;
+}
+
 interface InvoiceHistoryRow {
   id: number;
   customer_id: number | null;
@@ -19,6 +30,7 @@ interface InvoiceHistoryRow {
   total: string | number;
   paid_amount: string | number;
   remaining_balance: string | number;
+  allocated_payments?: InvoicePaymentLink[];
 }
 
 const fmt = (v: string | number) =>
@@ -40,6 +52,7 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
   const [error, setError] = useState<string>('');
   const [cancelModalInv, setCancelModalInv] = useState<InvoiceHistoryRow | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('');
+  const [paymentsModalInv, setPaymentsModalInv] = useState<InvoiceHistoryRow | null>(null);
 
   useEffect(() => {
     api<Customer[]>('/api/customers?include_inactive=true').then(setCustomers).catch(() => {});
@@ -304,6 +317,15 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
                         <button className="secondary" onClick={() => openAuthBlob(`/api/invoices/${x.id}/pdf`)}>
                           Preview PDF
                         </button>
+                        {(x.allocated_payments?.length ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => setPaymentsModalInv(x)}
+                          >
+                            Payments ({x.allocated_payments!.length})
+                          </button>
+                        )}
                         {x.status === 'draft' && hasPermission('invoices.create') && (
                           <>
                             <button className="secondary" onClick={() => nav(`/invoices/${x.id}/edit`)}>
@@ -339,6 +361,59 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
           </div>
         )}
       </div>
+
+      {paymentsModalInv && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: 680 }}>
+            <h2 style={{ marginTop: 0 }}>Allocated Payments — {paymentsModalInv.number}</h2>
+            <p className="muted-note" style={{ marginTop: 0 }}>
+              Party: <strong>{paymentsModalInv.customer_name}</strong> · Total: ₹ {fmt(paymentsModalInv.total)} · Paid: ₹ {fmt(paymentsModalInv.paid_amount)} · Remaining: ₹ {fmt(paymentsModalInv.remaining_balance)}
+            </p>
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Voucher</th>
+                  <th>Mode / Ref</th>
+                  <th className="num">Allocated (₹)</th>
+                  <th className="num">Receipt Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(paymentsModalInv.allocated_payments || []).map((pm) => (
+                  <tr key={`${pm.payment_receipt_id}-${pm.voucher_number}`}>
+                    <td>{pm.receipt_date}</td>
+                    <td><strong>{pm.voucher_type}</strong> {pm.voucher_number}</td>
+                    <td>
+                      {pm.payment_mode}
+                      {pm.transaction_reference ? <><br /><small>Ref: {pm.transaction_reference}</small></> : null}
+                    </td>
+                    <td className="num"><strong>₹ {fmt(pm.allocated_amount)}</strong></td>
+                    <td className="num">₹ {fmt(pm.receipt_amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="row-gap" style={{ marginTop: 14 }}>
+              <button type="button" className="secondary" onClick={() => setPaymentsModalInv(null)}>Close</button>
+              {paymentsModalInv.customer_id && (
+                <button
+                  type="button"
+                  className="primary"
+                  style={{ width: 'auto', margin: 0 }}
+                  onClick={() => {
+                    const cid = paymentsModalInv.customer_id;
+                    setPaymentsModalInv(null);
+                    nav(`/party-ledger?customerId=${cid}`);
+                  }}
+                >
+                  Open Party Ledger
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {cancelModalInv && (
         <div className="modal-backdrop">
