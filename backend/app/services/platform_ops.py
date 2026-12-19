@@ -49,6 +49,8 @@ DEFAULT_PLATFORM_CONFIG: dict[str, object] = {
     "default_invite_expiry_hours": 24,
     "default_support_session_minutes": 30,
     "maintenance_banner": "",
+    "payment_upi_id": "",
+    "payment_upi_name": "Jobills",
 }
 
 
@@ -112,6 +114,8 @@ def get_platform_settings_dict(platform_db: Session) -> dict:
         "default_invite_expiry_hours": int(resolved.get("default_invite_expiry_hours", 24)),
         "default_support_session_minutes": int(resolved.get("default_support_session_minutes", 30)),
         "maintenance_banner": str(resolved.get("maintenance_banner", "") or ""),
+        "payment_upi_id": str(resolved.get("payment_upi_id", "") or s.platform_upi_id or ""),
+        "payment_upi_name": str(resolved.get("payment_upi_name", "") or s.platform_upi_name or "Jobills"),
         "env_status": {
             "database_configured": True,
             "separate_platform_db": bool(s.platform_database_url),
@@ -119,6 +123,7 @@ def get_platform_settings_dict(platform_db: Session) -> dict:
             "resend_configured": bool(s.resend_api_key),
             "smtp_configured": bool(s.smtp_host and s.smtp_user and s.smtp_password),
             "google_client_id_configured": bool(s.google_client_id),
+            "platform_upi_configured": bool(str(resolved.get("payment_upi_id", "") or s.platform_upi_id or "").strip()),
             "secret_key_custom": s.secret_key != "development-only-change-me",
         },
     }

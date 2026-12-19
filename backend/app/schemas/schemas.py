@@ -563,6 +563,8 @@ class PlatformSettingsIn(BaseModel):
     default_invite_expiry_hours: int | None = Field(default=None, ge=1, le=168)
     default_support_session_minutes: int | None = Field(default=None, ge=5, le=120)
     maintenance_banner: str | None = Field(default=None, max_length=400)
+    payment_upi_id: str | None = Field(default=None, max_length=120)
+    payment_upi_name: str | None = Field(default=None, max_length=120)
 
 
 class BackgroundJobScheduleUpdateIn(BaseModel):

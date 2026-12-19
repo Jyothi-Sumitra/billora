@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     resend_from: str = ""
     email_from: str = ""
     cron_secret: str = ""
+    platform_upi_id: str = ""
+    platform_upi_name: str = "Jobills"
 
     def model_post_init(self, __context) -> None:
         raw = (
