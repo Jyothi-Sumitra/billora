@@ -15,7 +15,7 @@ if _has_separate_platform_db:
     if _is_sqlite:
         _kwargs["connect_args"] = {"check_same_thread": False}
     elif os.getenv("VERCEL"):
-        _kwargs.update({"pool_size": 2, "max_overflow": 2})
+        _kwargs.update({"pool_size": 2, "max_overflow": 2, "pool_recycle": 300})
     platform_engine = create_engine(_platform_url, **_kwargs)
 else:
     platform_engine = app_engine

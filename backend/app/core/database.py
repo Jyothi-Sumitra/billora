@@ -9,7 +9,7 @@ _engine_kwargs: dict = {"pool_pre_ping": True}
 if _is_sqlite:
     _engine_kwargs["connect_args"] = {"check_same_thread": False}
 elif os.getenv("VERCEL"):
-    _engine_kwargs.update({"pool_size": 2, "max_overflow": 3})
+    _engine_kwargs.update({"pool_size": 2, "max_overflow": 3, "pool_recycle": 300})
 
 engine = create_engine(settings.database_url, **_engine_kwargs)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)

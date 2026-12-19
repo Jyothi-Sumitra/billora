@@ -463,7 +463,7 @@ def _ensure_postgres_v1_backfill() -> None:
         )
         conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
         ver = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-        if ver not in ("0008", "0009", "0010", "0011"):
+        if ver not in ("0008", "0009", "0010", "0011", "0012", "0013", "0014"):
             conn.execute(
                 text(
                     "INSERT INTO platform_admins (user_id, is_active, mfa_enforced, notes) "
@@ -579,10 +579,32 @@ def _run_startup_schema_init() -> None:
             _sync_platform_business(plat_db, b, owners_map.get(b.owner_id, ""))
 
 
+def _is_postgres_schema_current() -> bool:
+    """Single lightweight query so Vercel cold starts skip 200+ redundant DDL statements."""
+    if engine.dialect.name != "postgresql":
+        return False
+    try:
+        with engine.connect() as conn:
+            found = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.columns "
+                    "WHERE (table_name = 'business_subscriptions' AND column_name = 'billing_cycle') "
+                    "   OR (table_name = 'business_settings' AND column_name = 'overdue_alert_days') "
+                    "   OR (table_name = 'subscription_payment_requests' AND column_name = 'payment_reference')"
+                )
+            ).scalar()
+            return int(found or 0) == 3
+    except Exception:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
         if engine.dialect.name == "postgresql":
+            if _is_postgres_schema_current():
+                yield
+                return
             with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
                 lock_conn.execute(text("SELECT pg_advisory_lock(780142007)"))
                 try:
