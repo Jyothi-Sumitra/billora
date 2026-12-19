@@ -19,6 +19,22 @@ interface AvailablePlanOption {
   features: Record<string, boolean>;
 }
 
+interface UpiPaymentIntent {
+  configured: boolean;
+  upi_id: string;
+  upi_name: string;
+  plan_code: string;
+  plan_name: string;
+  billing_cycle: string;
+  amount_inr: string;
+  txn_note: string;
+  upi_link: string | null;
+  gpay_link: string | null;
+  phonepe_link: string | null;
+  paytm_link: string | null;
+  qr_svg_data_url: string | null;
+}
+
 interface PendingPlanRequest {
   id: number;
   plan_code: string;
@@ -96,6 +112,30 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentNotes, setPaymentNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [upiIntent, setUpiIntent] = useState<UpiPaymentIntent | null>(null);
+  const [upiLoading, setUpiLoading] = useState(false);
+  const [copiedUpi, setCopiedUpi] = useState(false);
+
+  const openPlanPaymentModal = async (pl: AvailablePlanOption) => {
+    setSelectedPlan(pl);
+    setPaymentMode('UPI');
+    setPaymentRef('');
+    setPaymentNotes('');
+    setError('');
+    setCopiedUpi(false);
+    setUpiIntent(null);
+    setUpiLoading(true);
+    try {
+      const intent = await api<UpiPaymentIntent>(
+        `/api/subscription/upi-intent?plan_code=${encodeURIComponent(pl.code)}&billing_cycle=${encodeURIComponent(planCycleView)}`,
+      );
+      setUpiIntent(intent);
+    } catch {
+      setUpiIntent(null);
+    } finally {
+      setUpiLoading(false);
+    }
+  };
 
   const loadSub = async () => {
     setLoading(true);
@@ -393,13 +433,7 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
                             className="primary"
                             style={{ width: 'auto', margin: 0, fontSize: 12.5, padding: '7px 12px' }}
                             disabled={Boolean(subInfo.pending_request)}
-                            onClick={() => {
-                              setSelectedPlan(pl);
-                              setPaymentMode('UPI');
-                              setPaymentRef('');
-                              setPaymentNotes('');
-                              setError('');
-                            }}
+                            onClick={() => void openPlanPaymentModal(pl)}
                           >
                             {subInfo.pending_request ? 'Awaiting Verification' : `Choose ${cycleLabel}`}
                           </button>
@@ -423,22 +457,102 @@ export function SubscriptionPage({ Shell }: { Shell: React.FC<{ children: React.
                   </strong>
                   .
                 </p>
-                <div
-                  style={{
-                    background: '#f8fafc',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: 8,
-                    padding: '10px 12px',
-                    fontSize: 12.5,
-                    color: '#334155',
-                    marginBottom: 12,
-                  }}
-                >
-                  Complete your payment via UPI / Bank Transfer, then enter the transaction/UTR reference below. Once verified, your{' '}
-                  <strong>{selectedPlan.name}</strong> plan will be enabled automatically for{' '}
-                  {planCycleView === 'ANNUAL' ? '365 days' : '30 days'}.
-                  {subInfo.upgrade_contact_email ? ` Support: ${subInfo.upgrade_contact_email}` : ''}
-                </div>
+                {upiLoading && (
+                  <p className="muted-note" style={{ marginBottom: 12 }}>Generating UPI QR code &amp; payment links...</p>
+                )}
+
+                {!upiLoading && upiIntent?.configured && (
+                  <div
+                    style={{
+                      background: '#f8fafc',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: 10,
+                      padding: 14,
+                      marginBottom: 14,
+                      textAlign: 'center',
+                    }}
+                  >
+                    {upiIntent.qr_svg_data_url && (
+                      <div
+                        style={{
+                          display: 'inline-block',
+                          background: '#ffffff',
+                          padding: 10,
+                          borderRadius: 10,
+                          border: '1px solid #cbd5e1',
+                          marginBottom: 10,
+                        }}
+                      >
+                        <img
+                          src={upiIntent.qr_svg_data_url}
+                          alt={`UPI QR code for ${upiIntent.plan_name}`}
+                          style={{ width: 170, height: 170, display: 'block' }}
+                        />
+                      </div>
+                    )}
+                    <div style={{ fontSize: 13, color: '#0f172a', marginBottom: 6 }}>
+                      Scan with <strong>GPay, PhonePe, Paytm</strong> or any UPI app to pay{' '}
+                      <strong>₹ {Number(upiIntent.amount_inr).toLocaleString('en-IN')}</strong>
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 12.5, color: '#334155' }}>
+                      <span>UPI ID: <code>{upiIntent.upi_id}</code> ({upiIntent.upi_name})</span>
+                      <button
+                        type="button"
+                        className="secondary"
+                        style={{ width: 'auto', margin: 0, padding: '3px 8px', fontSize: 11.5 }}
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(upiIntent.upi_id);
+                          setCopiedUpi(true);
+                          setTimeout(() => setCopiedUpi(false), 2000);
+                        }}
+                      >
+                        {copiedUpi ? 'Copied!' : 'Copy'}
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
+                      {upiIntent.gpay_link && (
+                        <a className="btn-secondary" href={upiIntent.gpay_link} style={{ textDecoration: 'none', fontSize: 12, padding: '6px 12px' }}>
+                          Open GPay
+                        </a>
+                      )}
+                      {upiIntent.phonepe_link && (
+                        <a className="btn-secondary" href={upiIntent.phonepe_link} style={{ textDecoration: 'none', fontSize: 12, padding: '6px 12px' }}>
+                          Open PhonePe
+                        </a>
+                      )}
+                      {upiIntent.paytm_link && (
+                        <a className="btn-secondary" href={upiIntent.paytm_link} style={{ textDecoration: 'none', fontSize: 12, padding: '6px 12px' }}>
+                          Open Paytm
+                        </a>
+                      )}
+                      {upiIntent.upi_link && (
+                        <a className="btn-secondary" href={upiIntent.upi_link} style={{ textDecoration: 'none', fontSize: 12, padding: '6px 12px' }}>
+                          Any UPI App
+                        </a>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 8 }}>
+                      After completing the payment, enter the 12-digit UTR / Transaction Reference below so your plan can be activated.
+                    </div>
+                  </div>
+                )}
+
+                {!upiLoading && (!upiIntent || !upiIntent.configured) && (
+                  <div
+                    style={{
+                      background: '#f8fafc',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: 8,
+                      padding: '10px 12px',
+                      fontSize: 12.5,
+                      color: '#334155',
+                      marginBottom: 12,
+                    }}
+                  >
+                    Direct UPI ID is not configured yet by the platform administrator. You can still pay via UPI / Bank Transfer and submit your transaction/UTR reference below.
+                    {subInfo.upgrade_contact_email ? ` Support: ${subInfo.upgrade_contact_email}` : ''}
+                  </div>
+                )}
                 <label>
                   Payment Mode
                   <select value={paymentMode} onChange={(e) => setPaymentMode(e.target.value as typeof paymentMode)}>

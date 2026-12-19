@@ -199,6 +199,8 @@ interface PlatformSettingsPayload {
   default_invite_expiry_hours: number;
   default_support_session_minutes: number;
   maintenance_banner: string;
+  payment_upi_id?: string;
+  payment_upi_name?: string;
   env_status: Record<string, boolean>;
 }
 
@@ -727,6 +729,8 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
           default_invite_expiry_hours: Number(platSettings.default_invite_expiry_hours),
           default_support_session_minutes: Number(platSettings.default_support_session_minutes),
           maintenance_banner: platSettings.maintenance_banner,
+          payment_upi_id: platSettings.payment_upi_id ?? '',
+          payment_upi_name: platSettings.payment_upi_name ?? 'Jobills',
         }),
       });
       setPlatSettings(updated);
@@ -1607,6 +1611,24 @@ export function DeveloperConsolePage({ Shell }: { Shell: React.ComponentType<{ c
                       placeholder="Optional notice banner (no secrets)"
                     />
                   </label>
+                  <div className="item">
+                    <label>
+                      Direct UPI ID (for GPay / PhonePe / Paytm)
+                      <input
+                        value={platSettings.payment_upi_id || ''}
+                        onChange={(e) => setPlatSettings({ ...platSettings, payment_upi_id: e.target.value })}
+                        placeholder="e.g. yourname@okicici"
+                      />
+                    </label>
+                    <label>
+                      UPI Payee Name
+                      <input
+                        value={platSettings.payment_upi_name || ''}
+                        onChange={(e) => setPlatSettings({ ...platSettings, payment_upi_name: e.target.value })}
+                        placeholder="e.g. Jobills"
+                      />
+                    </label>
+                  </div>
                   <button type="submit" className="primary">Save Platform Settings</button>
                 </>
               )}
