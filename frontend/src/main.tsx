@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
@@ -7,16 +7,17 @@ import { API, api, authHeaders, openAuthBlob } from './services/api';
 import { Customer, Product } from './types';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ProtectedRoute, RoleShell } from './layouts/RoleLayouts';
-import { DashboardPage } from './pages/DashboardPage';
-import { CustomerAccountsPage } from './pages/CustomerAccountsPage';
-import { InvoiceHistoryPage } from './pages/InvoiceHistoryPage';
-import { PaymentsPage } from './pages/PaymentsPage';
 import { LoginPage, OnboardingPage, RegisterPage, ResetPasswordPage } from './pages/AuthPages';
-import { AcceptInvitationPage } from './pages/AcceptInvitationPage';
-import { DeveloperConsolePage } from './pages/DeveloperConsolePage';
-import { SettingsPage } from './pages/settings/SettingsPage';
-import { SubscriptionPage } from './pages/SubscriptionPage';
-import { VoucherSettingsPage } from './pages/VoucherSettingsPage';
+
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const CustomerAccountsPage = lazy(() => import('./pages/CustomerAccountsPage').then((m) => ({ default: m.CustomerAccountsPage })));
+const InvoiceHistoryPage = lazy(() => import('./pages/InvoiceHistoryPage').then((m) => ({ default: m.InvoiceHistoryPage })));
+const PaymentsPage = lazy(() => import('./pages/PaymentsPage').then((m) => ({ default: m.PaymentsPage })));
+const AcceptInvitationPage = lazy(() => import('./pages/AcceptInvitationPage').then((m) => ({ default: m.AcceptInvitationPage })));
+const DeveloperConsolePage = lazy(() => import('./pages/DeveloperConsolePage').then((m) => ({ default: m.DeveloperConsolePage })));
+const SettingsPage = lazy(() => import('./pages/settings/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const SubscriptionPage = lazy(() => import('./pages/SubscriptionPage').then((m) => ({ default: m.SubscriptionPage })));
+const VoucherSettingsPage = lazy(() => import('./pages/VoucherSettingsPage').then((m) => ({ default: m.VoucherSettingsPage })));
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
 document.addEventListener(
@@ -554,7 +555,8 @@ function HomeRedirect() {
 
 function App() {
   return (
-    <Routes>
+    <Suspense fallback={<div className="card" style={{ margin: 24 }}><p className="muted-note">Loading page...</p></div>}>
+      <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/onboarding" element={<OnboardingPage />} />
@@ -577,7 +579,8 @@ function App() {
       <Route path="/template" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><Template /></ProtectedRoute>} />
       <Route path="/invoices" element={<ProtectedRoute permission="invoices.read"><InvoiceHistoryPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="*" element={<HomeRedirect />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   );
 }
 
