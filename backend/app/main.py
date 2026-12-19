@@ -24,6 +24,7 @@ from app.api.deps import (
     current_developer,
     current_token_claims,
     current_user,
+    decode_refresh_token,
     get_active_platform_admin,
     require_roles,
 )
@@ -36,6 +37,7 @@ from app.core.security import (
     clear_db_rate_limit,
     clear_failed_logins,
     create_access_token,
+    create_refresh_token,
     hash_password,
     record_db_rate_failure,
     record_failed_login,
@@ -112,6 +114,7 @@ from app.schemas import (
     PlatformSettingsIn,
     ProductIn,
     ProductOut,
+    RefreshTokenIn,
     RegisterIn,
     RegisterOtpVerifyIn,
     SettingsFinancialYearIn,
@@ -306,6 +309,7 @@ def _ensure_postgres_user_columns() -> None:
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_invoice_created BOOLEAN NOT NULL DEFAULT TRUE;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_payment_received BOOLEAN NOT NULL DEFAULT TRUE;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_overdue_invoices BOOLEAN NOT NULL DEFAULT TRUE;",
+        "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS overdue_alert_days INTEGER NOT NULL DEFAULT 30;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_outstanding_balance BOOLEAN NOT NULL DEFAULT TRUE;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_payment_reminders BOOLEAN NOT NULL DEFAULT FALSE;",
         "ALTER TABLE business_settings ADD COLUMN IF NOT EXISTS notify_backup_completion BOOLEAN NOT NULL DEFAULT TRUE;",
@@ -412,6 +416,8 @@ def _ensure_postgres_user_columns() -> None:
         );
         """,
         "CREATE INDEX IF NOT EXISTS ix_sub_notif_biz_type ON subscription_notifications (business_id, notification_type);",
+        "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(20) NOT NULL DEFAULT 'MONTHLY';",
+        "ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(20);",
     ]
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(780142008)"))
@@ -660,7 +666,7 @@ def request_register_otp(
     return {"otp_sent": True, "email": email, "expires_minutes": 10}
 
 
-def _issue_session_token(
+def _issue_session_tokens(
     db: Session,
     u: User,
     role_str: str,
@@ -668,10 +674,10 @@ def _issue_session_token(
     business_id: int | None = None,
     membership_token_version: int | None = None,
     request: Request | None = None,
-) -> str:
+) -> tuple[str, str]:
     jti = uuid4().hex
     now = _utc_now_naive()
-    expires_at = now + timedelta(minutes=get_settings().access_token_expire_minutes)
+    expires_at = now + timedelta(days=get_settings().refresh_token_expire_days)
     db.add(
         UserSession(
             jti=jti,
@@ -684,7 +690,7 @@ def _issue_session_token(
         )
     )
     db.commit()
-    return create_access_token(
+    access = create_access_token(
         str(u.id),
         u.token_version,
         role_str,
@@ -693,6 +699,37 @@ def _issue_session_token(
         context_type=context_type,
         jti=jti,
     )
+    refresh = create_refresh_token(
+        str(u.id),
+        u.token_version,
+        role_str,
+        business_id=business_id,
+        membership_token_version=membership_token_version,
+        context_type=context_type,
+        jti=jti,
+    )
+    return access, refresh
+
+
+def _issue_session_token(
+    db: Session,
+    u: User,
+    role_str: str,
+    context_type: str = "BUSINESS",
+    business_id: int | None = None,
+    membership_token_version: int | None = None,
+    request: Request | None = None,
+) -> str:
+    access, _ = _issue_session_tokens(
+        db=db,
+        u=u,
+        role_str=role_str,
+        context_type=context_type,
+        business_id=business_id,
+        membership_token_version=membership_token_version,
+        request=request,
+    )
+    return access
 
 
 def _active_memberships_for_user(db: Session, user_id: int) -> list[tuple[BusinessMembership, Business]]:
@@ -752,7 +789,7 @@ def _auth_payload(request: Request, u: User, db: Session) -> dict:
         mtv = None
         needs_setup = True
 
-    token = _issue_session_token(
+    token, refresh = _issue_session_tokens(
         db=db,
         u=u,
         role_str=role_str,
@@ -763,6 +800,7 @@ def _auth_payload(request: Request, u: User, db: Session) -> dict:
     )
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "role": role_str,
         "is_developer": is_dev,
@@ -823,9 +861,10 @@ def verify_register_otp(
     platform_db.commit()
     _sync_platform_user(platform_db, u)
 
-    token = _issue_session_token(db=db, u=u, role_str="ADMIN", context_type="BUSINESS", request=request)
+    token, refresh = _issue_session_tokens(db=db, u=u, role_str="ADMIN", context_type="BUSINESS", request=request)
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "role": "ADMIN",
         "is_developer": False,
@@ -1141,6 +1180,88 @@ def logout_all_sessions(user: User = Depends(current_user), db: Session = Depend
     return {"logged_out_all": True}
 
 
+@app.post("/api/auth/refresh")
+def refresh_session_token(
+    data: RefreshTokenIn,
+    db: Session = Depends(get_db),
+):
+    claims = decode_refresh_token(data.refresh_token)
+    try:
+        user_id = int(claims["sub"])
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+    user = db.get(User, user_id)
+    if not user or not user.active or user.deleted_at is not None:
+        raise HTTPException(status_code=401, detail="Account is inactive or invalid")
+
+    tv = claims.get("tv")
+    if tv is not None and int(tv) != int(user.token_version):
+        raise HTTPException(status_code=401, detail="Session invalidated. Please sign in again.")
+
+    jti = claims.get("jti")
+    now = _utc_now_naive()
+    sess = db.get(UserSession, jti) if jti else None
+    if not sess or sess.user_id != user.id or sess.revoked_at is not None or now > sess.expires_at:
+        raise HTTPException(status_code=401, detail="Session expired or revoked. Please sign in again.")
+
+    ctx_type = claims.get("ctx") or sess.context_type or "BUSINESS"
+    bid = claims.get("bid") if claims.get("bid") is not None else sess.business_id
+    mtv = claims.get("mtv")
+
+    if ctx_type == "DEVELOPER":
+        if not get_active_platform_admin(db, user.id):
+            raise HTTPException(status_code=401, detail="Developer privileges are no longer active")
+        role_str = "DEVELOPER"
+        bid = None
+        mtv = None
+    elif bid is not None:
+        membership = db.query(BusinessMembership).filter_by(user_id=user.id, business_id=int(bid)).first()
+        if not membership or membership.status != MembershipStatus.ACTIVE:
+            raise HTTPException(status_code=401, detail="Business membership is no longer active")
+        if mtv is not None and int(mtv) != int(membership.membership_token_version):
+            raise HTTPException(status_code=401, detail="Business membership session was revoked")
+        b = db.get(Business, int(bid))
+        if not b or b.deleted_at is not None or not b.active or b.status != BusinessStatus.ACTIVE:
+            raise HTTPException(status_code=401, detail="Business account is suspended or inactive")
+        role_str = membership.role.value
+        mtv = membership.membership_token_version
+    else:
+        role_str = user.role.value
+        mtv = None
+
+    sess.last_seen_at = now
+    sess.expires_at = now + timedelta(days=get_settings().refresh_token_expire_days)
+    db.commit()
+
+    new_access = create_access_token(
+        str(user.id),
+        user.token_version,
+        role_str,
+        business_id=int(bid) if bid is not None else None,
+        membership_token_version=int(mtv) if mtv is not None else None,
+        context_type=ctx_type,
+        jti=sess.jti,
+    )
+    new_refresh = create_refresh_token(
+        str(user.id),
+        user.token_version,
+        role_str,
+        business_id=int(bid) if bid is not None else None,
+        membership_token_version=int(mtv) if mtv is not None else None,
+        context_type=ctx_type,
+        jti=sess.jti,
+    )
+    return {
+        "access_token": new_access,
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+        "role": role_str,
+        "context_type": ctx_type,
+        "active_business_id": int(bid) if bid is not None else None,
+    }
+
+
 @app.post("/api/auth/switch-context")
 def switch_workspace_context(
     request: Request,
@@ -1151,8 +1272,8 @@ def switch_workspace_context(
     if data.context_type == "DEVELOPER":
         if not get_active_platform_admin(db, user.id):
             raise HTTPException(403, "Developer privileges require an active PlatformAdmin grant")
-        token = _issue_session_token(db=db, u=user, role_str="DEVELOPER", context_type="DEVELOPER", request=request)
-        return {"access_token": token, "token_type": "bearer", "context_type": "DEVELOPER", "role": "DEVELOPER", "business_id": None}
+        token, refresh = _issue_session_tokens(db=db, u=user, role_str="DEVELOPER", context_type="DEVELOPER", request=request)
+        return {"access_token": token, "refresh_token": refresh, "token_type": "bearer", "context_type": "DEVELOPER", "role": "DEVELOPER", "business_id": None}
 
     if data.business_id is None:
         raise HTTPException(422, "business_id is required when switching to BUSINESS context")
@@ -1163,7 +1284,7 @@ def switch_workspace_context(
     if not b or b.deleted_at is not None or not b.active or b.status != BusinessStatus.ACTIVE:
         raise HTTPException(403, "Selected business account is suspended or inactive")
 
-    token = _issue_session_token(
+    token, refresh = _issue_session_tokens(
         db=db,
         u=user,
         role_str=membership.role.value,
@@ -1174,6 +1295,7 @@ def switch_workspace_context(
     )
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "context_type": "BUSINESS",
         "role": membership.role.value,
@@ -1262,7 +1384,7 @@ def change_password(
             mtv = m.membership_token_version
             log_audit(db, m.business_id, user, "PASSWORD_CHANGED", "USER", user.id, "Password updated by user")
     db.commit()
-    token = _issue_session_token(
+    token, refresh = _issue_session_tokens(
         db=db,
         u=user,
         role_str=role_str,
@@ -1271,7 +1393,7 @@ def change_password(
         membership_token_version=int(mtv) if mtv is not None else None,
         request=request,
     )
-    return TokenOut(access_token=token)
+    return TokenOut(access_token=token, refresh_token=refresh)
 
 
 @app.post("/api/business")
@@ -1363,7 +1485,7 @@ def create_business(
     db.refresh(b)
     _sync_platform_user(platform_db, user)
     _sync_platform_business(platform_db, b, user.email)
-    scoped_token = _issue_session_token(
+    scoped_token, scoped_refresh = _issue_session_tokens(
         db=db,
         u=user,
         role_str="ADMIN",
@@ -1372,7 +1494,7 @@ def create_business(
         membership_token_version=1,
         request=request,
     )
-    return {"id": b.id, "name": b.name, "access_token": scoped_token}
+    return {"id": b.id, "name": b.name, "access_token": scoped_token, "refresh_token": scoped_refresh}
 
 
 @app.get("/api/business")
@@ -1567,6 +1689,7 @@ def developer_transition_subscription(
         business_id=business_id,
         action=data.action,
         plan_code=data.plan_code,
+        billing_cycle=data.billing_cycle,
         trial_days=data.trial_days,
         period_days=data.period_days,
         grace_days=data.grace_days,
@@ -2404,7 +2527,7 @@ def public_accept_invitation(
         client_ip=client_ip,
     )
     _sync_platform_user(platform_db, user)
-    scoped_token = _issue_session_token(
+    scoped_token, scoped_refresh = _issue_session_tokens(
         db=db,
         u=user,
         role_str=membership.role.value,
@@ -2416,6 +2539,7 @@ def public_accept_invitation(
     return {
         "accepted": True,
         "access_token": scoped_token,
+        "refresh_token": scoped_refresh,
         "token_type": "bearer",
         "role": membership.role.value,
         "business_id": b.id,
@@ -3436,6 +3560,7 @@ def get_all_settings(
             "notify_invoice_created": s.notify_invoice_created,
             "notify_payment_received": s.notify_payment_received,
             "notify_overdue_invoices": s.notify_overdue_invoices,
+            "overdue_alert_days": int(getattr(s, "overdue_alert_days", None) or 30),
             "notify_outstanding_balance": s.notify_outstanding_balance,
             "notify_payment_reminders": s.notify_payment_reminders,
             "notify_backup_completion": s.notify_backup_completion,

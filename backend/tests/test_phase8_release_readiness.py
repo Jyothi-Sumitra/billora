@@ -327,3 +327,134 @@ def test_context_switching_support_mode_logout_revocation_and_secret_hygiene(p8_
     assert "tok123" not in leaked
     assert "999999" not in leaked
     assert "mysecret" not in leaked
+
+
+def test_jwt_refresh_token_lifecycle_and_revocation(p8_ctx):
+    client, _, _, ids = p8_ctx
+    login = client.post("/api/auth/login", data={"username": "dual@jobills.in", "password": "DualPass123!"})
+    assert login.status_code == 200, login.text
+    body = login.json()
+    access = body["access_token"]
+    refresh = body["refresh_token"]
+    assert access and refresh
+
+    # Refresh token cannot be used as a Bearer access token
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {refresh}"}).status_code == 401
+
+    # Valid refresh token issues fresh access & refresh tokens
+    ref = client.post("/api/auth/refresh", json={"refresh_token": refresh})
+    assert ref.status_code == 200, ref.text
+    ref_body = ref.json()
+    assert ref_body["access_token"] and ref_body["refresh_token"]
+    new_h = {"Authorization": f"Bearer {ref_body['access_token']}"}
+    assert client.get("/api/auth/me", headers=new_h).status_code == 200
+
+    # Logout revokes the underlying UserSession, invalidating both access and refresh tokens
+    assert client.post("/api/auth/logout", headers=new_h).status_code == 200
+    assert client.get("/api/auth/me", headers=new_h).status_code == 401
+    assert client.post("/api/auth/refresh", json={"refresh_token": ref_body["refresh_token"]}).status_code == 401
+
+
+def test_second_payment_with_empty_allocations_marks_invoice_paid(p8_ctx):
+    client, _, _, ids = p8_ctx
+    h = _auth(client, "owner-a@jk.com", "OwnerAPass123!")
+
+    cust = client.post(
+        "/api/customers",
+        headers=h,
+        json={"company_name": "Two Pay Buyer", "billing_address": "Vijayawada", "state": "Andhra Pradesh", "state_code": "37"},
+    )
+    assert cust.status_code == 200, cust.text
+    cid = cust.json()["id"]
+
+    inv = client.post(
+        "/api/invoices",
+        headers=h,
+        json={
+            "customer_id": cid,
+            "invoice_date": "2026-06-15",
+            "items": [{"description": "Goods", "quantity": 1, "rate": 1000, "gst_rate": 0}],
+        },
+    )
+    assert inv.status_code == 200, inv.text
+    inv_id = inv.json()["id"]
+    assert client.post(f"/api/invoices/{inv_id}/issue", headers=h).status_code == 200
+
+    # Payment 1: explicit allocation -> PARTIAL
+    p1 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": cid,
+            "receipt_date": "2026-06-16",
+            "amount": 400,
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "Bank Account",
+            "allocations": [{"invoice_id": inv_id, "amount": 400}],
+        },
+    )
+    assert p1.status_code == 200, p1.text
+    rows1 = [r for r in client.get("/api/invoices", headers=h).json() if r["id"] == inv_id]
+    assert rows1[0]["payment_category"] == "PARTIAL"
+    assert Decimal(str(rows1[0]["paid_amount"])) == Decimal("400.00")
+    assert Decimal(str(rows1[0]["remaining_balance"])) == Decimal("600.00")
+
+    # Payment 2: empty allocations [] (as PaymentsPage sent when boxes were blank) -> must auto-allocate FIFO & mark PAID
+    p2 = client.post(
+        "/api/payments",
+        headers=h,
+        json={
+            "customer_id": cid,
+            "receipt_date": "2026-06-17",
+            "amount": 600,
+            "payment_mode": "BANK_TRANSFER",
+            "account_name": "Bank Account",
+            "allocations": [],
+        },
+    )
+    assert p2.status_code == 200, p2.text
+    assert p2.json()["voucher_type"] == "BR"
+
+    rows2 = [r for r in client.get("/api/invoices", headers=h).json() if r["id"] == inv_id]
+    assert rows2[0]["payment_category"] == "PAID"
+    assert rows2[0]["is_paid"] is True
+    assert Decimal(str(rows2[0]["paid_amount"])) == Decimal("1000.00")
+    assert Decimal(str(rows2[0]["remaining_balance"])) == Decimal("0.00")
+
+
+def test_custom_overdue_alert_days_setting_and_notification(p8_ctx):
+    from datetime import date as _date, timedelta as _td
+
+    client, _, _, _ = p8_ctx
+    h = _auth(client, "owner-a@jk.com", "OwnerAPass123!")
+
+    # Create a customer and an unpaid invoice issued 15 days ago
+    cid = client.post(
+        "/api/customers",
+        headers=h,
+        json={"company_name": "Late Payer Co", "billing_address": "Vijayawada", "state": "Andhra Pradesh", "state_code": "37"},
+    ).json()["id"]
+    inv_date = (_date.today() - _td(days=15)).isoformat()
+    inv_id = client.post(
+        "/api/invoices",
+        headers=h,
+        json={"customer_id": cid, "issue_date": inv_date, "items": [{"description": "Item", "quantity": 1, "rate": 500, "gst_rate": 0}]},
+    ).json()["id"]
+    assert client.post(f"/api/invoices/{inv_id}/issue", headers=h).status_code == 200
+
+    # Default threshold is 30 days -> NOT overdue yet (OUTSTANDING_INVOICE)
+    s_default = client.get("/api/settings/all", headers=h).json()["notifications"]
+    assert s_default["overdue_alert_days"] == 30
+    alerts_30 = [a for a in client.get("/api/dashboard", headers=h).json()["alerts"] if a["invoice_id"] == inv_id]
+    assert alerts_30 and alerts_30[0]["kind"] == "OUTSTANDING_INVOICE"
+
+    # Set custom threshold to 10 days -> now triggers high-priority OVERDUE_INVOICE
+    assert client.put(
+        "/api/settings/notifications",
+        headers=h,
+        json={"notify_overdue_invoices": True, "overdue_alert_days": 10},
+    ).status_code == 200
+    assert client.get("/api/settings/all", headers=h).json()["notifications"]["overdue_alert_days"] == 10
+    alerts_10 = [a for a in client.get("/api/dashboard", headers=h).json()["alerts"] if a["invoice_id"] == inv_id]
+    assert alerts_10 and alerts_10[0]["kind"] == "OVERDUE_INVOICE"
+    assert "threshold: 10 days" in alerts_10[0]["detail"]

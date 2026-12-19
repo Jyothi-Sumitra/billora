@@ -38,6 +38,7 @@ export function NotificationsSettingsSection({ bundle, onSaved, onDirtyChange }:
         method: 'PUT',
         body: JSON.stringify({
           ...form,
+          overdue_alert_days: Math.max(1, Math.min(365, Number(form.overdue_alert_days || 30))),
           email_sender: form.email_sender || null,
           email_provider: form.email_provider || null,
           whatsapp_provider: form.whatsapp_provider || null,
@@ -83,6 +84,24 @@ export function NotificationsSettingsSection({ bundle, onSaved, onDirtyChange }:
               />
             </div>
           ))}
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
+            <label htmlFor="notif-overdue-days" style={{ marginBottom: 4 }}>
+              Overdue Invoice Alert Threshold (Days)
+              <input
+                id="notif-overdue-days"
+                type="number"
+                min={1}
+                max={365}
+                disabled={!canEdit || !form.notify_overdue_invoices}
+                value={form.overdue_alert_days ?? 30}
+                onChange={(e) => setField('overdue_alert_days', Number(e.target.value || 30) as never)}
+                style={{ maxWidth: 140, marginTop: 6 }}
+              />
+            </label>
+            <small className="muted-note">
+              Show a high-priority overdue notification whenever an issued invoice remains unpaid for more than this many days (default: 30 days).
+            </small>
+          </div>
         </div>
 
         <div>

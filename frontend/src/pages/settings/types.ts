@@ -113,6 +113,7 @@ export interface SettingsBundle {
     notify_invoice_created: boolean;
     notify_payment_received: boolean;
     notify_overdue_invoices: boolean;
+    overdue_alert_days: number;
     notify_outstanding_balance: boolean;
     notify_payment_reminders: boolean;
     notify_backup_completion: boolean;

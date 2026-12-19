@@ -385,23 +385,28 @@ def get_dashboard_data(
         ):
             all_paid_map[iid] = money(Decimal(str(amt)))
 
+    biz_settings = business.settings
+    notify_overdue = bool(biz_settings.notify_overdue_invoices) if biz_settings else True
+    notify_outstanding = bool(biz_settings.notify_outstanding_balance) if biz_settings else True
+    overdue_days_threshold = int(getattr(biz_settings, "overdue_alert_days", None) or 30) if biz_settings else 30
+
     for inv in all_issued:
         rem = money(money(inv.grand_total) - all_paid_map.get(inv.id, Decimal("0.00")))
         if rem > Decimal("0.00"):
             age_days = (today - inv.issue_date).days
             cname = cust_map[inv.customer_id].company_name if inv.customer_id in cust_map else "-"
-            if age_days > 30:
+            if notify_overdue and age_days > overdue_days_threshold:
                 alerts.append(
                     {
                         "severity": "high",
                         "kind": "OVERDUE_INVOICE",
                         "title": f"Overdue invoice {inv.number} ({age_days} days)",
-                        "detail": f"{cname} — ₹ {rem:.2f} pending since {inv.issue_date.isoformat()}",
+                        "detail": f"{cname} — ₹ {rem:.2f} unpaid for {age_days} days (threshold: {overdue_days_threshold} days, issued {inv.issue_date.isoformat()})",
                         "customer_id": inv.customer_id,
                         "invoice_id": inv.id,
                     }
                 )
-            else:
+            elif notify_outstanding:
                 alerts.append(
                     {
                         "severity": "medium",

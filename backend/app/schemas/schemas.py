@@ -55,7 +55,12 @@ class UserResetPasswordIn(BaseModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"
+
+
+class RefreshTokenIn(BaseModel):
+    refresh_token: str = Field(min_length=10, max_length=4096)
 
 
 class BusinessIn(BaseModel):
@@ -385,6 +390,7 @@ class SettingsNotificationsIn(BaseModel):
     notify_invoice_created: bool = True
     notify_payment_received: bool = True
     notify_overdue_invoices: bool = True
+    overdue_alert_days: int = Field(default=30, ge=1, le=365)
     notify_outstanding_balance: bool = True
     notify_payment_reminders: bool = False
     notify_backup_completion: bool = True
@@ -518,6 +524,7 @@ class SubscriptionPlanIn(BaseModel):
 class BusinessSubscriptionUpdateIn(BaseModel):
     plan_code: str = Field(min_length=2, max_length=40)
     status: str = Field(pattern=r"^(TRIALING|ACTIVE|PAST_DUE|SUSPENDED|CANCELLED|LEGACY_EXEMPT)$")
+    billing_cycle: str | None = Field(default=None, pattern=r"^(MONTHLY|ANNUAL|YEARLY)$")
     trial_ends_at: date | None = None
     current_period_start: date | None = None
     current_period_end: date | None = None
@@ -529,6 +536,7 @@ class BusinessSubscriptionUpdateIn(BaseModel):
 class SubscriptionTransitionIn(BaseModel):
     action: str = Field(pattern=r"^(start_trial|extend_trial|activate|renew|reactivate|mark_past_due|set_grace|suspend|cancel|set_legacy_exempt)$")
     plan_code: str | None = Field(default=None, min_length=2, max_length=40)
+    billing_cycle: str | None = Field(default=None, pattern=r"^(MONTHLY|ANNUAL|YEARLY)$")
     trial_days: int | None = Field(default=None, ge=1, le=365)
     period_days: int | None = Field(default=None, ge=1, le=3660)
     grace_days: int | None = Field(default=None, ge=1, le=90)
