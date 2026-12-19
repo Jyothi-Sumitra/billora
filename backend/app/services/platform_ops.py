@@ -26,6 +26,7 @@ from app.models import (
     PlatformErrorEvent,
     Product,
     SubscriptionHistory,
+    SubscriptionPaymentRequest,
     SubscriptionPlan,
     SubscriptionStatus,
     SupportAccessSession,
@@ -528,6 +529,18 @@ def list_subscriptions_view(
         .limit(30)
         .all()
     )
+    req_rows = (
+        db.query(SubscriptionPaymentRequest, Business, SubscriptionPlan, User)
+        .join(Business, SubscriptionPaymentRequest.business_id == Business.id)
+        .join(SubscriptionPlan, SubscriptionPaymentRequest.plan_id == SubscriptionPlan.id)
+        .join(User, SubscriptionPaymentRequest.requested_by_user_id == User.id)
+        .order_by(
+            (SubscriptionPaymentRequest.status == "PENDING").desc(),
+            SubscriptionPaymentRequest.id.desc(),
+        )
+        .limit(50)
+        .all()
+    )
     return {
         "plans": [
             {
@@ -578,6 +591,25 @@ def list_subscriptions_view(
                 "updated_at": sub.updated_at.isoformat() if sub.updated_at else None,
             }
             for (sub, b, pl) in rows
+        ],
+        "payment_requests": [
+            {
+                "id": pr.id,
+                "business_id": b.id,
+                "business_name": b.name,
+                "requested_by_email": u.email,
+                "plan_code": pl.code,
+                "plan_name": pl.name,
+                "billing_cycle": pr.billing_cycle,
+                "amount_inr": str(pr.amount_inr),
+                "payment_mode": pr.payment_mode,
+                "payment_reference": pr.payment_reference,
+                "notes": pr.notes,
+                "status": pr.status,
+                "review_notes": pr.review_notes,
+                "created_at": pr.created_at.isoformat() if pr.created_at else None,
+            }
+            for (pr, b, pl, u) in req_rows
         ],
         "history": [
             {

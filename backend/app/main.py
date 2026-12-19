@@ -124,7 +124,9 @@ from app.schemas import (
     SettingsProfileIn,
     SettingsSecurityIn,
     SettingsTaxIn,
+    SubscriptionPaymentReviewIn,
     SubscriptionPlanIn,
+    SubscriptionPlanRequestIn,
     SubscriptionTransitionIn,
     SupportSessionCreateIn,
     SwitchContextIn,
@@ -195,6 +197,8 @@ from app.services.subscriptions import (
     enforce_entitlement,
     get_business_usage,
     process_all_subscriptions_lifecycle,
+    review_plan_payment_request,
+    submit_plan_payment_request,
     transition_business_subscription,
 )
 from app.services.financial_year import available_financial_years, date_to_fy_short
@@ -418,6 +422,25 @@ def _ensure_postgres_user_columns() -> None:
         "CREATE INDEX IF NOT EXISTS ix_sub_notif_biz_type ON subscription_notifications (business_id, notification_type);",
         "ALTER TABLE business_subscriptions ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(20) NOT NULL DEFAULT 'MONTHLY';",
         "ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(20);",
+        """
+        CREATE TABLE IF NOT EXISTS subscription_payment_requests (
+            id SERIAL PRIMARY KEY,
+            business_id INTEGER NOT NULL REFERENCES businesses(id),
+            requested_by_user_id INTEGER NOT NULL REFERENCES users(id),
+            plan_id INTEGER NOT NULL REFERENCES subscription_plans(id),
+            billing_cycle VARCHAR(20) NOT NULL DEFAULT 'MONTHLY',
+            amount_inr NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            payment_mode VARCHAR(30) NOT NULL DEFAULT 'UPI',
+            payment_reference VARCHAR(120) NOT NULL,
+            notes TEXT,
+            status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+            reviewed_by_user_id INTEGER REFERENCES users(id),
+            review_notes TEXT,
+            reviewed_at TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_sub_pay_req_biz_status ON subscription_payment_requests (business_id, status);",
     ]
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(780142008)"))
@@ -1708,6 +1731,26 @@ def developer_process_subscriptions_lifecycle(
     return process_all_subscriptions_lifecycle(db, platform_db, actor)
 
 
+@app.post("/api/developer/subscription-requests/{request_id}/review")
+def developer_review_subscription_request(
+    request_id: int,
+    data: SubscriptionPaymentReviewIn,
+    request: Request,
+    actor: User = Depends(current_developer),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return review_plan_payment_request(
+        db=db,
+        platform_db=platform_db,
+        actor=actor,
+        request_id=request_id,
+        decision=data.decision,
+        review_notes=data.review_notes,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
 @app.get("/api/developer/businesses/{business_id}/usage")
 def developer_business_usage(
     business_id: int,
@@ -2576,6 +2619,28 @@ def get_my_subscription(
     platform_db: Session = Depends(get_platform_db),
 ):
     return build_subscription_overview(db, platform_db, ctx.business)
+
+
+@app.post("/api/subscription/request-plan")
+def request_subscription_plan(
+    data: SubscriptionPlanRequestIn,
+    request: Request,
+    ctx: TenantContext = Depends(RequirePermission("settings.manage")),
+    db: Session = Depends(get_db),
+    platform_db: Session = Depends(get_platform_db),
+):
+    return submit_plan_payment_request(
+        db=db,
+        platform_db=platform_db,
+        business=ctx.business,
+        actor=ctx.user,
+        plan_code=data.plan_code,
+        billing_cycle=data.billing_cycle,
+        payment_mode=data.payment_mode,
+        payment_reference=data.payment_reference,
+        notes=data.notes,
+        ip_address=request.client.host if request.client else None,
+    )
 
 
 @app.get("/api/financial-years")

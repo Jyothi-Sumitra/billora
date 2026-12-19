@@ -23,6 +23,7 @@ from app.models import (
     Product,
     SubscriptionHistory,
     SubscriptionNotificationLog,
+    SubscriptionPaymentRequest,
     SubscriptionPlan,
     SubscriptionStatus,
     User,
@@ -101,6 +102,11 @@ def billing_cycle_days(cycle: str | None) -> int:
 
 def effective_plan_price(plan: SubscriptionPlan, cycle: str | None) -> Decimal:
     return Decimal(str(plan.price_inr_yearly or 0)) if normalize_billing_cycle(cycle) == "ANNUAL" else Decimal(str(plan.price_inr_monthly or 0))
+
+
+def is_legacy_plan(plan: SubscriptionPlan) -> bool:
+    """Developer-only legacy plans are never exposed in customer-facing plan catalogs."""
+    return "LEGACY" in (plan.code or "").strip().upper()
 
 
 def parse_features(raw: str | None) -> dict[str, bool]:
@@ -516,6 +522,8 @@ def build_subscription_overview(
     )
     available_plans = []
     for pl in active_plans:
+        if is_legacy_plan(pl):
+            continue
         monthly_price = Decimal(str(pl.price_inr_monthly or 0))
         yearly_price = Decimal(str(pl.price_inr_yearly or 0))
         savings_pct = 0
@@ -541,11 +549,38 @@ def build_subscription_overview(
             }
         )
 
+    pending_req = (
+        db.query(SubscriptionPaymentRequest, SubscriptionPlan)
+        .join(SubscriptionPlan, SubscriptionPaymentRequest.plan_id == SubscriptionPlan.id)
+        .filter(
+            SubscriptionPaymentRequest.business_id == business.id,
+            SubscriptionPaymentRequest.status == "PENDING",
+        )
+        .order_by(SubscriptionPaymentRequest.id.desc())
+        .first()
+    )
+    pending_request_out = (
+        {
+            "id": pending_req[0].id,
+            "plan_code": pending_req[1].code,
+            "plan_name": pending_req[1].name,
+            "billing_cycle": pending_req[0].billing_cycle,
+            "amount_inr": str(pending_req[0].amount_inr),
+            "payment_mode": pending_req[0].payment_mode,
+            "payment_reference": pending_req[0].payment_reference,
+            "status": pending_req[0].status,
+            "created_at": pending_req[0].created_at.isoformat() if pending_req[0].created_at else None,
+        }
+        if pending_req
+        else None
+    )
+
     return {
         "business_id": business.id,
         "status": sub.status.value,
         "billing_cycle": cycle,
         "current_rate_inr": str(effective_plan_price(plan, cycle)),
+        "pending_request": pending_request_out,
         "plan": {
             "id": plan.id,
             "code": plan.code,
@@ -795,6 +830,191 @@ def process_all_subscriptions_lifecycle(db: Session, platform_db: Session, actor
         commit=True,
     )
     return {"evaluated": evaluated, "transitioned": transitioned}
+
+
+def submit_plan_payment_request(
+    db: Session,
+    platform_db: Session | None,
+    business: Business,
+    actor: User,
+    plan_code: str,
+    billing_cycle: str,
+    payment_mode: str,
+    payment_reference: str,
+    notes: str | None = None,
+    ip_address: str | None = None,
+) -> dict:
+    """Record a Business Admin's plan choice and manual payment reference for Developer verification."""
+    pl = db.query(SubscriptionPlan).filter_by(code=plan_code.strip().upper(), active=True).first()
+    if not pl or is_legacy_plan(pl):
+        raise HTTPException(404, "Selected subscription plan is not available.")
+
+    existing = (
+        db.query(SubscriptionPaymentRequest)
+        .filter_by(business_id=business.id, status="PENDING")
+        .first()
+    )
+    if existing:
+        raise HTTPException(
+            409,
+            "You already have a pending plan payment request awaiting verification. Please wait for approval or contact support.",
+        )
+
+    cycle = normalize_billing_cycle(billing_cycle)
+    amount = effective_plan_price(pl, cycle)
+    ref = payment_reference.strip()
+    if len(ref) < 3:
+        raise HTTPException(422, "Please provide a valid payment/UTR reference number.")
+
+    req = SubscriptionPaymentRequest(
+        business_id=business.id,
+        requested_by_user_id=actor.id,
+        plan_id=pl.id,
+        billing_cycle=cycle,
+        amount_inr=amount,
+        payment_mode=payment_mode.strip().upper(),
+        payment_reference=ref,
+        notes=(notes or "").strip() or None,
+        status="PENDING",
+    )
+    db.add(req)
+    db.add(
+        SubscriptionHistory(
+            business_id=business.id,
+            plan_id=pl.id,
+            event_type="PAYMENT_SUBMITTED",
+            billing_cycle=cycle,
+            payment_reference=ref,
+            actor_user_id=actor.id,
+            notes=f"Payment submitted for {pl.code} ({cycle}) — ₹{amount:.2f} via {req.payment_mode} (Ref: {ref})",
+        )
+    )
+    db.commit()
+    db.refresh(req)
+
+    if platform_db is not None:
+        log_platform_audit(
+            platform_db,
+            actor_user_id=actor.id,
+            actor_role="ADMIN",
+            action="SUBSCRIPTION_PAYMENT_SUBMITTED",
+            entity_type="SUBSCRIPTION_PAYMENT_REQUEST",
+            entity_id=req.id,
+            target_business_id=business.id,
+            details=f"{business.name} submitted payment for {pl.code} ({cycle}) ₹{amount:.2f} ref={ref}",
+            ip_address=ip_address,
+            commit=True,
+        )
+
+    support_email = get_settings().support_email
+    if support_email and is_email_configured():
+        send_email_best_effort(
+            support_email,
+            f"Jobills plan payment submitted — {business.name} ({pl.code} {cycle})",
+            f"<p><strong>{business.name}</strong> ({actor.email}) submitted payment for <strong>{pl.name} ({cycle})</strong>.</p>"
+            f"<p>Amount: <strong>₹{amount:.2f}</strong><br/>Mode: {req.payment_mode}<br/>Reference: {ref}</p>"
+            f"<p>Review and activate it from the Developer Console → Subscriptions tab.</p>",
+            f"{business.name} ({actor.email}) submitted ₹{amount:.2f} via {req.payment_mode} (Ref: {ref}) for {pl.name} ({cycle}).",
+        )
+
+    return {
+        "id": req.id,
+        "plan_code": pl.code,
+        "plan_name": pl.name,
+        "billing_cycle": cycle,
+        "amount_inr": str(amount),
+        "payment_mode": req.payment_mode,
+        "payment_reference": req.payment_reference,
+        "status": req.status,
+    }
+
+
+def review_plan_payment_request(
+    db: Session,
+    platform_db: Session,
+    actor: User,
+    request_id: int,
+    decision: str,
+    review_notes: str | None = None,
+    ip_address: str | None = None,
+) -> dict:
+    """Developer approves (activates plan for 30/365 days) or rejects a pending plan payment request."""
+    req = db.get(SubscriptionPaymentRequest, request_id)
+    if not req:
+        raise HTTPException(404, "Subscription payment request not found")
+    if req.status != "PENDING":
+        raise HTTPException(409, f"This request has already been {req.status.lower()}.")
+
+    pl = db.get(SubscriptionPlan, req.plan_id)
+    biz = db.get(Business, req.business_id)
+    if not pl or not biz:
+        raise HTTPException(404, "Associated plan or business not found")
+
+    now = _now_naive()
+    dec = decision.strip().upper()
+    if dec == "APPROVE":
+        transition_business_subscription(
+            db=db,
+            platform_db=platform_db,
+            actor=actor,
+            business_id=biz.id,
+            action="activate",
+            plan_code=pl.code,
+            billing_cycle=req.billing_cycle,
+            payment_reference=req.payment_reference,
+            notes=(review_notes or f"Approved payment request #{req.id} ({req.payment_mode} ref {req.payment_reference})").strip(),
+            ip_address=ip_address,
+        )
+        req.status = "APPROVED"
+    elif dec == "REJECT":
+        req.status = "REJECTED"
+        db.add(
+            SubscriptionHistory(
+                business_id=biz.id,
+                plan_id=pl.id,
+                event_type="PAYMENT_REJECTED",
+                billing_cycle=req.billing_cycle,
+                payment_reference=req.payment_reference,
+                actor_user_id=actor.id,
+                notes=(review_notes or f"Payment request #{req.id} rejected").strip(),
+            )
+        )
+    else:
+        raise HTTPException(422, "Decision must be APPROVE or REJECT.")
+
+    req.reviewed_by_user_id = actor.id
+    req.review_notes = (review_notes or "").strip() or None
+    req.reviewed_at = now
+    db.commit()
+
+    log_platform_audit(
+        platform_db,
+        actor_user_id=actor.id,
+        actor_role="DEVELOPER",
+        action=f"SUBSCRIPTION_PAYMENT_{req.status}",
+        entity_type="SUBSCRIPTION_PAYMENT_REQUEST",
+        entity_id=req.id,
+        target_business_id=biz.id,
+        details=f"{biz.name}: {req.status} {pl.code} ({req.billing_cycle}) ref={req.payment_reference}",
+        ip_address=ip_address,
+        commit=True,
+    )
+
+    owner = db.get(User, biz.owner_id)
+    if owner and owner.email and is_email_configured():
+        subj = (
+            f"Your Jobills {pl.name} ({req.billing_cycle}) plan is now active!"
+            if req.status == "APPROVED"
+            else f"Update on your Jobills plan payment request (#{req.id})"
+        )
+        body = (
+            f"Your payment reference {req.payment_reference} (₹{req.amount_inr}) has been verified and your {pl.name} ({req.billing_cycle}) plan is now active."
+            if req.status == "APPROVED"
+            else f"We could not verify payment reference {req.payment_reference}. Notes: {req.review_notes or 'Please contact support.'}"
+        )
+        send_email_best_effort(owner.email, subj, f"<p>{body}</p>", body)
+
+    return {"id": req.id, "status": req.status, "business_id": biz.id, "plan_code": pl.code, "billing_cycle": req.billing_cycle}
 
 
 def check_usage_approaching_limits(db: Session, platform_db: Session | None) -> dict:
