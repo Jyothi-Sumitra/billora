@@ -562,3 +562,38 @@ def test_legacy_plan_hidden_and_payment_request_approval_flow(sub_ctx):
     assert me_after["billing_cycle"] == "ANNUAL"
     assert me_after["pending_request"] is None
     assert me_after["dates"]["days_remaining"] >= 364
+
+
+def test_direct_upi_intent_qr_and_deep_links(sub_ctx):
+    client, _, _, _, _ = sub_ctx
+    h_dev = _auth(client, "dev@jobills.in", "DevPass123!")
+    h_b = _auth(client, "owner-b@acme.com", "OwnerBPass123!")
+
+    # Before UPI ID is configured -> configured=False
+    r0 = client.get("/api/subscription/upi-intent?plan_code=STARTER_TEST&billing_cycle=MONTHLY", headers=h_b)
+    assert r0.status_code == 200, r0.text
+    assert r0.json()["configured"] is False
+
+    # Legacy plan never exposes UPI intent
+    assert client.get("/api/subscription/upi-intent?plan_code=FREE_LEGACY&billing_cycle=MONTHLY", headers=h_b).status_code == 404
+
+    # Developer configures direct UPI ID & name via platform settings
+    upd = client.put(
+        "/api/developer/settings",
+        headers=h_dev,
+        json={"payment_upi_id": "jobills@okicici", "payment_upi_name": "Jobills Billing"},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["payment_upi_id"] == "jobills@okicici"
+
+    # Admin gets real scannable SVG QR + GPay, PhonePe, Paytm, and generic UPI deep links
+    r1 = client.get("/api/subscription/upi-intent?plan_code=STARTER_TEST&billing_cycle=ANNUAL", headers=h_b)
+    assert r1.status_code == 200, r1.text
+    data = r1.json()
+    assert data["configured"] is True
+    assert data["amount_inr"] == "9999.00"
+    assert data["upi_link"].startswith("upi://pay?") and "jobills%40okicici" in data["upi_link"]
+    assert data["gpay_link"].startswith("tez://upi/pay?")
+    assert data["phonepe_link"].startswith("phonepe://pay?")
+    assert data["paytm_link"].startswith("paytmmp://pay?")
+    assert data["qr_svg_data_url"].startswith("data:image/svg+xml;base64,")
