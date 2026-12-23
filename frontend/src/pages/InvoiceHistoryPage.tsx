@@ -336,6 +336,11 @@ export function InvoiceHistoryPage({ Shell }: { Shell: React.ComponentType<{ chi
                             </button>
                           </>
                         )}
+                        {x.status === 'issued' && hasPermission('invoices.create') && (
+                          <button className="secondary" onClick={() => nav(`/invoices/${x.id}/edit`)}>
+                            Edit
+                          </button>
+                        )}
                         {(x.payment_category === 'UNPAID' || x.payment_category === 'PARTIAL') && x.customer_id && hasPermission('payments.record') && (
                           <button className="secondary" onClick={() => nav(`/payments?customerId=${x.customer_id}`)}>
                             Record Payment

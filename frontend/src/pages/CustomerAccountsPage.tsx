@@ -540,7 +540,6 @@ export function CustomerAccountsPage({
                     const hasCredit = Number(t.credit_amount) > 0;
                     const linkedAllocs = t.allocations || [];
                     const isAllocatedPayment = hasCredit && linkedAllocs.length > 0;
-                    const pmtIdx = t.payment_receipt_id ? pmtGroupIdx[t.payment_receipt_id] : undefined;
                     const linkedInvGroups = t.entry_type === 'INVOICE' && t.invoice_id ? (invGroups[t.invoice_id] || []) : [];
 
                     const groupTooltip = isAllocatedPayment
@@ -571,11 +570,7 @@ export function CustomerAccountsPage({
                           </td>
                           <td>
                             {linkedInvGroups.length > 0 && (
-                              <span style={{ marginRight: 2 }} title={groupTooltip}>
-                                {linkedInvGroups.map((g) => (
-                                  <span key={`${t.id}-dot-${g.label}`} className={`pay-grp-dot pay-grp-${g.idx}`} />
-                                ))}
-                              </span>
+                              <span className="pay-grp-dot pay-grp-1" title={groupTooltip} />
                             )}
                             {t.voucher_number}
                           </td>
@@ -594,7 +589,7 @@ export function CustomerAccountsPage({
                                   <button
                                     key={`${t.id}-alloc-${a.invoice_id}`}
                                     type="button"
-                                    className={`alloc-chip no-print ${pmtIdx !== undefined ? `pay-grp-${pmtIdx}` : ''}`}
+                                    className="alloc-chip no-print pay-grp-1"
                                     title={`Open invoice ${a.invoice_number}`}
                                     onClick={() => openAuthBlob(`/api/invoices/${a.invoice_id}/pdf`)}
                                   >
@@ -604,7 +599,9 @@ export function CustomerAccountsPage({
                               </div>
                             )}
                           </td>
-                          <td className="num">{Number(t.debit_amount) > 0 ? t.debit_amount : ''}</td>
+                          <td className={`num ${Number(t.debit_amount) > 0 && linkedInvGroups.length > 0 ? 'debit-paid' : ''}`}>
+                            {Number(t.debit_amount) > 0 ? t.debit_amount : ''}
+                          </td>
                           <td className={`num ${hasCredit ? (isSettlement ? 'credit-highlight' : 'bal-cr') : ''}`}>
                             {hasCredit ? t.credit_amount : ''}
                           </td>

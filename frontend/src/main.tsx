@@ -39,6 +39,8 @@ function CreateInvoice() {
   const { invoiceId } = useParams();
   const navigate = useNavigate();
   const [draftId, setDraftId] = useState<number | null>(invoiceId ? Number(invoiceId) : null);
+  const [editingStatus, setEditingStatus] = useState<'draft' | 'issued' | 'cancelled' | null>(null);
+  const [editingNumber, setEditingNumber] = useState<string | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customer, setCustomer] = useState('');
@@ -55,6 +57,10 @@ function CreateInvoice() {
 
   useEffect(() => {
     setDraftId(invoiceId ? Number(invoiceId) : null);
+    if (!invoiceId) {
+      setEditingStatus(null);
+      setEditingNumber(null);
+    }
   }, [invoiceId]);
 
   useEffect(() => {
@@ -63,10 +69,14 @@ function CreateInvoice() {
       if (invoiceId) {
         api<any>(`/api/invoices/${invoiceId}`)
           .then((inv) => {
-            if (inv.status !== 'draft') {
-              setError('Only draft invoices can be edited. Issued invoices are immutable.');
+            if (inv.status === 'cancelled') {
+              setEditingStatus('cancelled');
+              setEditingNumber(inv.number || null);
+              setError('Cancelled invoices cannot be edited.');
               return;
             }
+            setEditingStatus(inv.status);
+            setEditingNumber(inv.number || null);
             setCustomer(inv.customer_id ? String(inv.customer_id) : '');
             setIssueDate(inv.issue_date || new Date().toISOString().slice(0, 10));
             setPlaceOfSupply(inv.place_of_supply || '');
@@ -95,7 +105,7 @@ function CreateInvoice() {
           .catch((e) => setError((e as Error).message));
       }
     }).catch(() => {});
-    api<Customer[]>('/api/customers?active_only=true').then(setCustomers).catch(() => {});
+    api<Customer[]>(invoiceId ? '/api/customers?include_inactive=true' : '/api/customers?active_only=true').then(setCustomers).catch(() => {});
   }, [invoiceId]);
 
   const change = (i: number, k: string, v: string) =>
@@ -150,6 +160,15 @@ function CreateInvoice() {
     try {
       const payload = buildPayload();
       let targetId = draftId;
+      if (targetId && editingStatus === 'issued') {
+        const updated = await api<{ number: string; grand_total: string }>(`/api/invoices/${targetId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage(`Invoice ${updated.number} updated and regenerated (₹${Number(updated.grand_total).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}). Party Ledger debit synced.`);
+        setTimeout(() => navigate('/invoices'), 900);
+        return;
+      }
       if (targetId) {
         await api(`/api/invoices/${targetId}`, { method: 'PUT', body: JSON.stringify(payload) });
       } else {
@@ -158,6 +177,8 @@ function CreateInvoice() {
       }
       const issued = await api(`/api/invoices/${targetId}/issue`, { method: 'POST' });
       setDraftId(null);
+      setEditingStatus(null);
+      setEditingNumber(null);
       setMessage(`Invoice ${issued.number} issued (${issued.voucher_type}). Debit transaction posted to customer ledger.`);
       if (invoiceId) {
         setTimeout(() => navigate('/invoices'), 900);
@@ -171,8 +192,18 @@ function CreateInvoice() {
     <Shell>
       <header>
         <div>
-          <h1>{draftId ? `Edit draft invoice #${draftId}` : 'Create invoice'}</h1>
-          <p>Save drafts to refine later, or issue immediately to assign the voucher series and post a Debit entry.</p>
+          <h1>
+            {editingStatus === 'issued' && editingNumber
+              ? `Edit invoice ${editingNumber}`
+              : draftId
+                ? `Edit draft invoice #${draftId}`
+                : 'Create invoice'}
+          </h1>
+          <p>
+            {editingStatus === 'issued'
+              ? 'Changes are saved and regenerated under the exact same invoice number, and the Party Ledger debit entry updates automatically.'
+              : 'Save drafts to refine later, or issue immediately to assign the voucher series and post a Debit entry.'}
+          </p>
         </div>
       </header>
       <form className="card" onSubmit={submit}>
@@ -282,10 +313,19 @@ function CreateInvoice() {
           <Plus size={16} /> Add item
         </button>
         <div className="actions row-gap">
-          <button type="button" className="secondary" onClick={() => void saveDraftOnly()}>
-            {draftId ? 'Update draft' : 'Save as draft'}
+          {editingStatus !== 'issued' && (
+            <button type="button" className="secondary" onClick={() => void saveDraftOnly()}>
+              {draftId ? 'Update draft' : 'Save as draft'}
+            </button>
+          )}
+          <button type="submit" className="primary" disabled={editingStatus === 'cancelled'}>
+            {editingStatus === 'issued' ? 'Save & regenerate invoice' : 'Generate & issue invoice'}
           </button>
-          <button type="submit" className="primary">Generate &amp; issue invoice</button>
+          {editingStatus === 'issued' && draftId && (
+            <button type="button" className="secondary" onClick={() => openAuthBlob(`/api/invoices/${draftId}/pdf`)}>
+              Preview PDF
+            </button>
+          )}
         </div>
         {message && <p className="notice">{message}</p>}
       </form>

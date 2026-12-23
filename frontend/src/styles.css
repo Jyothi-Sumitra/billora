@@ -342,6 +342,8 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .bal-cr { color: #0f766e; }
 .bal-zero { color: #15803d; }
 .credit-highlight { background: #fef2f2; color: #b91c1c; font-weight: 600; }
+.debit-paid { background: #dcfce7; color: #166534; font-weight: 600; }
+html[data-theme="dark"] .debit-paid { background: rgba(34, 197, 94, 0.2); color: #86efac; }
 .opening-row { background: #f8fafc; }
 .sub-item-row { background: #fcfdff; }
 .sub-item-row td { padding-top: 6px; padding-bottom: 6px; color: #334155; }
