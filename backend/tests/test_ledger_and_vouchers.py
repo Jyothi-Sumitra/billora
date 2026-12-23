@@ -772,9 +772,10 @@ def test_dashboard_calculations_reconciliation_and_isolation(test_ctx):
     assert dec["collected"] == 3500.0
     assert dec["outstanding_trend"] == 3500.0
 
-    # Real alerts: unpaid inv1 and bank payment missing UTR reference
+    # Real alerts: bank payment missing UTR reference (under-threshold unpaid invoice is not alerted yet)
     alert_kinds = {a["kind"] for a in d["alerts"]}
-    assert "OUTSTANDING_INVOICE" in alert_kinds or "OVERDUE_INVOICE" in alert_kinds
+    assert "OUTSTANDING_INVOICE" not in alert_kinds
+    assert "OVERDUE_INVOICE" not in alert_kinds
     assert "PAYMENT_VERIFICATION" in alert_kinds
 
     # Honest system info

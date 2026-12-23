@@ -299,3 +299,121 @@ def test_explicit_mode_with_empty_or_partial_allocations_does_not_auto_fifo(allo
     credit_row = [t for t in led["transactions"] if t["payment_receipt_id"] == pmt.json()["id"]][0]
     assert credit_row["allocation_label"] == "Unallocated Credit"
     assert credit_row["allocations"] == []
+
+
+def test_edit_issued_invoice_same_number_syncs_ledger_and_guards_payments(alloc_ctx):
+    client, SessionLocal, ids = alloc_ctx
+    h1 = _auth(client, "a@test.in", "Pass123!")
+
+    cid = client.post(
+        "/api/customers",
+        headers=h1,
+        json={"company_name": "Edit Target Co", "billing_address": "Vijayawada", "state": "Andhra Pradesh", "state_code": "37"},
+    ).json()["id"]
+    other_cid = client.post(
+        "/api/customers",
+        headers=h1,
+        json={"company_name": "Second Co", "billing_address": "Guntur", "state": "Andhra Pradesh", "state_code": "37"},
+    ).json()["id"]
+
+    inv = _issue_invoice(client, h1, cid, "1000.00", "2026-07-01")
+    inv_id = inv["id"]
+    orig_num = inv["number"]
+
+    # Edit issued invoice -> keeps SAME invoice number, updates total & Party Ledger debit in place
+    upd = client.put(
+        f"/api/invoices/{inv_id}",
+        headers=h1,
+        json={
+            "customer_id": cid,
+            "issue_date": "2026-07-01",
+            "items": [{"description": "Updated Goods", "quantity": 2, "rate": 750, "gst_rate": 0}],
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["number"] == orig_num
+    assert Decimal(upd.json()["grand_total"]) == Decimal("1500.00")
+
+    with SessionLocal() as db:
+        txns = db.query(CustomerTransaction).filter_by(business_id=ids["b1"], invoice_id=inv_id, entry_type="INVOICE").all()
+        assert len(txns) == 1
+        assert Decimal(str(txns[0].debit_amount)) == Decimal("1500.00")
+        assert "Updated Goods" in txns[0].narration
+
+    # Regenerated PDF works
+    assert client.get(f"/api/invoices/{inv_id}/pdf", headers=h1).status_code == 200
+
+    # Allocate ₹1,000 payment to this invoice
+    pmt = client.post(
+        "/api/payments",
+        headers=h1,
+        json={
+            "customer_id": cid,
+            "receipt_date": "2026-07-05",
+            "amount": 1000,
+            "payment_mode": "UPI",
+            "account_name": "Bank Account",
+            "allocation_mode": "EXPLICIT",
+            "allocations": [{"invoice_id": inv_id, "amount": 1000}],
+        },
+    )
+    assert pmt.status_code == 200, pmt.text
+
+    # Cannot change customer while payments are allocated
+    bad_cust = client.put(
+        f"/api/invoices/{inv_id}",
+        headers=h1,
+        json={
+            "customer_id": other_cid,
+            "issue_date": "2026-07-01",
+            "items": [{"description": "Moved", "quantity": 2, "rate": 750, "gst_rate": 0}],
+        },
+    )
+    assert bad_cust.status_code == 409
+
+    # Shrinking invoice total below already-allocated ₹1,000 IS allowed:
+    # trims allocation to ₹800, preserves ₹1,000 payment receipt credit -> ₹200 Cr customer advance
+    ok_low = client.put(
+        f"/api/invoices/{inv_id}",
+        headers=h1,
+        json={
+            "customer_id": cid,
+            "issue_date": "2026-07-01",
+            "items": [{"description": "Reduced Qty", "quantity": 1, "rate": 800, "gst_rate": 0}],
+        },
+    )
+    assert ok_low.status_code == 200, ok_low.text
+    assert ok_low.json()["number"] == orig_num
+    assert Decimal(ok_low.json()["grand_total"]) == Decimal("800.00")
+
+    with SessionLocal() as db:
+        from app.models import PaymentAllocation, PaymentReceipt
+
+        allocs = db.query(PaymentAllocation).filter_by(business_id=ids["b1"], invoice_id=inv_id).all()
+        assert len(allocs) == 1
+        assert Decimal(str(allocs[0].allocated_amount)) == Decimal("800.00")
+        rcpt = db.query(PaymentReceipt).filter_by(business_id=ids["b1"], id=pmt.json()["id"]).first()
+        assert Decimal(str(rcpt.amount)) == Decimal("1000.00")
+        assert Decimal(str(rcpt.allocated_amount)) == Decimal("800.00")
+        assert Decimal(str(rcpt.excess_advance_amount)) == Decimal("200.00")
+
+    led_low = client.get(f"/api/customers/{cid}/ledger", headers=h1).json()
+    assert Decimal(led_low["summary"]["closing_balance"]) == Decimal("-200.00")
+    inv_hist_low = client.get(f"/api/invoices?customer_id={cid}", headers=h1).json()
+    inv_row = next(r for r in (inv_hist_low["items"] if isinstance(inv_hist_low, dict) else inv_hist_low) if r["id"] == inv_id)
+    assert Decimal(str(inv_row["remaining_balance"])) == Decimal("0.00")
+    assert inv_row["payment_category"] == "PAID"
+
+    # Editing up to ₹1,800 succeeds & updates ledger closing balance to ₹800 Dr
+    ok_up = client.put(
+        f"/api/invoices/{inv_id}",
+        headers=h1,
+        json={
+            "customer_id": cid,
+            "issue_date": "2026-07-01",
+            "items": [{"description": "Revised Qty", "quantity": 3, "rate": 600, "gst_rate": 0}],
+        },
+    )
+    assert ok_up.status_code == 200, ok_up.text
+    led = client.get(f"/api/customers/{cid}/ledger", headers=h1).json()
+    assert Decimal(led["summary"]["closing_balance"]) == Decimal("800.00")
