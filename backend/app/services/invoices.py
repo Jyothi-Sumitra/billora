@@ -127,14 +127,123 @@ def update_draft(db: Session, business: Business, invoice_id: int, data: Invoice
     invoice = db.query(Invoice).filter_by(id=invoice_id, business_id=business.id).with_for_update().first()
     if not invoice:
         raise HTTPException(404, "Invoice not found")
-    if invoice.status != InvoiceStatus.DRAFT:
-        raise HTTPException(409, "Only draft invoices can be edited; issued invoices are immutable.")
-    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id, active=True).first()
+    if invoice.status == InvoiceStatus.CANCELLED:
+        raise HTTPException(409, "Cancelled invoices cannot be edited.")
+
+    customer = db.query(Customer).filter_by(id=data.customer_id, business_id=business.id).first()
     if not customer:
+        raise HTTPException(404, "Customer not found")
+    if invoice.status == InvoiceStatus.DRAFT and not customer.active:
         raise HTTPException(404, "Customer not found or inactive")
+
+    is_issued = invoice.status == InvoiceStatus.ISSUED
+    allocated_paid = Decimal("0.00")
+    if is_issued:
+        assert_period_open(business, invoice.issue_date)
+        assert_period_open(business, data.issue_date or invoice.issue_date)
+        allocated_raw = (
+            db.query(func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))
+            .join(PaymentReceipt, PaymentAllocation.payment_receipt_id == PaymentReceipt.id)
+            .filter(
+                PaymentAllocation.business_id == business.id,
+                PaymentAllocation.invoice_id == invoice.id,
+                PaymentReceipt.status == PaymentStatus.RECORDED,
+            )
+            .scalar()
+            or Decimal("0.00")
+        )
+        allocated_paid = money(Decimal(str(allocated_raw)))
+        if allocated_paid > Decimal("0.00") and invoice.customer_id != customer.id:
+            raise HTTPException(
+                409,
+                "Cannot change customer on an invoice with linked payments. Reverse or edit linked payments first.",
+            )
+
     db.query(InvoiceItem).filter_by(invoice_id=invoice.id, business_id=business.id).delete(synchronize_session=False)
     db.flush()
     _apply_invoice_payload(db, business, customer, invoice, data)
+    db.flush()
+
+    if is_issued:
+        new_total = money(invoice.grand_total)
+        if new_total < allocated_paid:
+            # Trim linked allocations (newest first) so the edited invoice stays reconciled.
+            # The original payment receipt & CustomerTransaction credit remain untouched,
+            # so any excess cleanly becomes a customer advance / credit (Cr) balance.
+            excess_to_trim = money(allocated_paid - new_total)
+            alloc_rows = (
+                db.query(PaymentAllocation)
+                .join(PaymentReceipt, PaymentAllocation.payment_receipt_id == PaymentReceipt.id)
+                .filter(
+                    PaymentAllocation.business_id == business.id,
+                    PaymentAllocation.invoice_id == invoice.id,
+                    PaymentReceipt.status == PaymentStatus.RECORDED,
+                )
+                .order_by(PaymentReceipt.receipt_date.desc(), PaymentAllocation.id.desc())
+                .all()
+            )
+            affected_receipt_ids: set[int] = set()
+            for alloc in alloc_rows:
+                if excess_to_trim <= Decimal("0.00"):
+                    break
+                alloc_amt = money(Decimal(str(alloc.allocated_amount)))
+                reduction = min(alloc_amt, excess_to_trim)
+                new_alloc_amt = money(alloc_amt - reduction)
+                affected_receipt_ids.add(alloc.payment_receipt_id)
+                if new_alloc_amt <= Decimal("0.00"):
+                    db.delete(alloc)
+                else:
+                    alloc.allocated_amount = new_alloc_amt
+                excess_to_trim = money(excess_to_trim - reduction)
+            db.flush()
+
+            for rid in affected_receipt_ids:
+                receipt = (
+                    db.query(PaymentReceipt)
+                    .filter_by(id=rid, business_id=business.id)
+                    .with_for_update()
+                    .first()
+                )
+                if not receipt:
+                    continue
+                total_alloc_raw = (
+                    db.query(func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))
+                    .filter_by(business_id=business.id, payment_receipt_id=receipt.id)
+                    .scalar()
+                    or Decimal("0.00")
+                )
+                total_alloc = money(Decimal(str(total_alloc_raw)))
+                receipt.allocated_amount = total_alloc
+                receipt.excess_advance_amount = money(max(Decimal("0.00"), money(receipt.amount) - total_alloc))
+
+        # Update the linked INVOICE debit entry in Party Ledger in place (same invoice number & voucher series)
+        inv_items = (
+            db.query(InvoiceItem)
+            .filter_by(invoice_id=invoice.id, business_id=business.id)
+            .order_by(InvoiceItem.position.asc())
+            .all()
+        )
+        narration = f"Sales Invoice {invoice.number}"
+        if inv_items:
+            first_desc = inv_items[0].description.strip()
+            narration = f"{first_desc} (+{len(inv_items) - 1} more) - {invoice.number}" if len(inv_items) > 1 else f"{first_desc} ({invoice.number})"
+
+        txn = (
+            db.query(CustomerTransaction)
+            .filter_by(
+                business_id=business.id,
+                source_type="INVOICE",
+                source_id=invoice.id,
+                entry_type=TransactionEntryType.INVOICE,
+            )
+            .first()
+        )
+        if txn:
+            txn.customer_id = invoice.customer_id
+            txn.transaction_date = invoice.issue_date
+            txn.debit_amount = money(invoice.grand_total)
+            txn.narration = narration
+
     db.commit()
     db.refresh(invoice)
     return invoice

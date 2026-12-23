@@ -3167,9 +3167,24 @@ def edit_invoice_draft(
     ctx: TenantContext = Depends(RequirePermission("invoices.create")),
     db: Session = Depends(get_db),
 ):
+    prev_inv = db.query(Invoice).filter_by(id=invoice_id, business_id=ctx.business.id).first()
+    prev_total = str(prev_inv.grand_total) if prev_inv else None
     inv = update_draft(db, ctx.business, invoice_id, data, user=ctx.user)
-    log_audit(db, ctx.business.id, ctx.user, "INVOICE_DRAFT_UPDATED", "INVOICE", inv.id, f"Updated draft invoice #{inv.id}", commit=True)
-    return {"id": inv.id, "status": inv.status, "grand_total": str(inv.grand_total)}
+    action = "INVOICE_ISSUED_EDITED" if inv.status == InvoiceStatus.ISSUED else "INVOICE_DRAFT_UPDATED"
+    detail = (
+        f"Edited issued invoice {inv.number} (total {prev_total} -> {inv.grand_total})"
+        if inv.status == InvoiceStatus.ISSUED
+        else f"Updated draft invoice #{inv.id}"
+    )
+    log_audit(db, ctx.business.id, ctx.user, action, "INVOICE", inv.id, detail, commit=True)
+    return {
+        "id": inv.id,
+        "number": inv.number,
+        "voucher_type": inv.voucher_type,
+        "voucher_number": inv.voucher_number,
+        "status": inv.status,
+        "grand_total": str(inv.grand_total),
+    }
 
 
 @app.post("/api/invoices/{invoice_id}/issue")
