@@ -4331,10 +4331,11 @@ from app.services.hindsight_service import (
 
 
 class _AdvisorAskIn(_AdvisorBaseModel):
-    question: str = _AdvisorField(..., min_length=2, max_length=1000)
+    question: str = _AdvisorField(..., min_length=1, max_length=1000)
     financial_year: str | None = None
     from_date: date | None = None
     to_date: date | None = None
+    history: list[dict[str, str]] | None = None
 
 
 class _AdvisorNoteIn(_AdvisorBaseModel):
@@ -4374,7 +4375,7 @@ def ask_advisor_endpoint(
         from_date=payload.from_date,
         to_date=payload.to_date,
     )
-    return _ask_advisor(ctx.business, payload.question, insights)
+    return _ask_advisor(ctx.business, payload.question, insights, history=payload.history)
 
 
 @app.post("/api/insights/sync")
