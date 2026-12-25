@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     cron_secret: str = ""
     platform_upi_id: str = ""
     platform_upi_name: str = "Jobills"
+    hindsight_api_key: str = ""
+    hindsight_base_url: str = "https://api.hindsight.ai"
 
     def model_post_init(self, __context) -> None:
         raw = (

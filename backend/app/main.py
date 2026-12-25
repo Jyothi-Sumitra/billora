@@ -4311,3 +4311,123 @@ def list_my_feedback(
         }
         for r in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# AI Business Advisor (Exact SQL Product Analytics + Hindsight Cloud Memory)
+# ---------------------------------------------------------------------------
+
+from pydantic import BaseModel as _AdvisorBaseModel, Field as _AdvisorField
+from app.services.insights import (
+    build_product_insights as _build_product_insights,
+    format_snapshot_for_hindsight as _format_snapshot_for_hindsight,
+)
+from app.services.hindsight_service import (
+    ask_advisor as _ask_advisor,
+    hindsight_bank_id as _hindsight_bank_id,
+    is_hindsight_configured as _is_hindsight_configured,
+    retain_memory as _retain_memory,
+)
+
+
+class _AdvisorAskIn(_AdvisorBaseModel):
+    question: str = _AdvisorField(..., min_length=2, max_length=1000)
+    financial_year: str | None = None
+    from_date: date | None = None
+    to_date: date | None = None
+
+
+class _AdvisorNoteIn(_AdvisorBaseModel):
+    note: str = _AdvisorField(..., min_length=3, max_length=1000)
+
+
+@app.get("/api/insights/products")
+def get_product_insights_endpoint(
+    financial_year: str | None = Query(default=None),
+    from_date: date | None = Query(default=None),
+    to_date: date | None = Query(default=None),
+    ctx: TenantContext = Depends(RequirePermission("reports.read")),
+    db: Session = Depends(get_db),
+):
+    data = _build_product_insights(
+        db,
+        ctx.business,
+        financial_year=financial_year,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    data["hindsight_configured"] = _is_hindsight_configured()
+    data["bank_id"] = _hindsight_bank_id(ctx.business.id)
+    return data
+
+
+@app.post("/api/insights/ask")
+def ask_advisor_endpoint(
+    payload: _AdvisorAskIn,
+    ctx: TenantContext = Depends(RequirePermission("reports.read")),
+    db: Session = Depends(get_db),
+):
+    insights = _build_product_insights(
+        db,
+        ctx.business,
+        financial_year=payload.financial_year,
+        from_date=payload.from_date,
+        to_date=payload.to_date,
+    )
+    return _ask_advisor(ctx.business, payload.question, insights)
+
+
+@app.post("/api/insights/sync")
+def sync_insights_to_hindsight(
+    financial_year: str | None = Query(default=None),
+    from_date: date | None = Query(default=None),
+    to_date: date | None = Query(default=None),
+    ctx: TenantContext = Depends(RequirePermission("reports.read")),
+    db: Session = Depends(get_db),
+):
+    insights = _build_product_insights(
+        db,
+        ctx.business,
+        financial_year=financial_year,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    snapshot = _format_snapshot_for_hindsight(ctx.business.name, insights)
+    result = _retain_memory(
+        ctx.business,
+        snapshot,
+        metadata={
+            "source": "jobills_snapshot",
+            "period": insights["period_label"],
+            "invoice_count": insights["invoice_count"],
+        },
+    )
+    if not result["ok"]:
+        raise HTTPException(
+            503 if result.get("configured") else 400,
+            result.get("error") or "Failed to sync snapshot to Hindsight.",
+        )
+    return {
+        "synced": True,
+        "period_label": insights["period_label"],
+        "invoice_count": insights["invoice_count"],
+        "bank_id": result["bank_id"],
+    }
+
+
+@app.post("/api/insights/remember")
+def remember_business_note_endpoint(
+    payload: _AdvisorNoteIn,
+    ctx: TenantContext = Depends(RequirePermission("reports.read")),
+):
+    result = _retain_memory(
+        ctx.business,
+        payload.note.strip(),
+        metadata={"source": "owner_note"},
+    )
+    if not result["ok"]:
+        raise HTTPException(
+            503 if result.get("configured") else 400,
+            result.get("error") or "Failed to save note to Hindsight.",
+        )
+    return {"saved": True, "bank_id": result["bank_id"]}
