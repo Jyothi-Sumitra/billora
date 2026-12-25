@@ -12,6 +12,7 @@ import {
   Receipt,
   Settings,
   Shield,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -164,6 +165,7 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
         <Link className={cls('/customers')} to="/customers"><Users size={16} /> Add customers</Link>
         <Link className={cls('/products')} to="/products"><Package size={16} /> Add products</Link>
         <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments &amp; vouchers</Link>
+        <Link className={cls('/ai-advisor')} to="/ai-advisor"><Sparkles size={16} /> AI Advisor</Link>
         <Link className={cls('/subscription')} to="/subscription"><CreditCard size={16} /> Subscription</Link>
         <Link className={cls('/settings')} to="/settings" style={{ marginTop: 'auto' }}><Settings size={16} /> Settings</Link>
       </aside>
@@ -191,6 +193,7 @@ export function AccountantLayout({ children }: { children: React.ReactNode }) {
         <Link className={cls('/customers')} to="/customers"><Users size={16} /> Customers</Link>
         <Link className={cls('/products')} to="/products"><Package size={16} /> Products</Link>
         <Link className={cls('/payments')} to="/payments"><Receipt size={16} /> Payments &amp; vouchers</Link>
+        <Link className={cls('/ai-advisor')} to="/ai-advisor"><Sparkles size={16} /> AI Advisor</Link>
         <Link className={cls('/reports')} to="/reports"><BarChart3 size={16} /> Reports</Link>
         <button
           style={{ marginTop: 'auto' }}

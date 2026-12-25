@@ -904,3 +904,283 @@ html[data-theme="dark"] .biz-preview-card { background: #0f172a; border-color: #
   .settings-rail { flex-direction: row; overflow-x: auto; position: static; }
   .settings-rail-btn { white-space: nowrap; }
 }
+
+/* AI Advisor Chatbot UI */
+.advisor-shell {
+  padding: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid #dbe4f0;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+  background: #ffffff;
+}
+
+.advisor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  background: linear-gradient(135deg, #0b1f4d 0%, #143d8a 58%, #0284c7 100%);
+  color: #ffffff;
+}
+
+.advisor-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.advisor-avatar-sm {
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.advisor-avatar-bot {
+  background: linear-gradient(135deg, #dbeafe, #e0f2fe);
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.advisor-avatar-user {
+  background: linear-gradient(135deg, #0b1f4d, #1d4ed8);
+  color: #ffffff;
+}
+
+.advisor-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #4ade80;
+  box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.25);
+  display: inline-block;
+}
+
+.advisor-header-select {
+  width: auto !important;
+  margin: 0 !important;
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+  border-radius: 8px !important;
+  background: rgba(255, 255, 255, 0.14) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+}
+
+.advisor-header-select option {
+  color: #0f172a;
+  background: #ffffff;
+}
+
+.advisor-clear-btn {
+  width: auto !important;
+  margin: 0 !important;
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+  border-radius: 8px !important;
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: #f8fafc !important;
+  border: 1px solid rgba(255, 255, 255, 0.22) !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.advisor-clear-btn:hover {
+  background: rgba(255, 255, 255, 0.22) !important;
+}
+
+.advisor-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 290px;
+  max-height: 410px;
+  overflow-y: auto;
+  padding: 18px;
+  background:
+    radial-gradient(circle at top right, rgba(224, 242, 254, 0.55), transparent 45%),
+    #f8fafc;
+}
+
+.advisor-msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  max-width: 86%;
+}
+
+.advisor-msg-row.user {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+
+.advisor-msg-row.assistant {
+  align-self: flex-start;
+}
+
+.advisor-bubble {
+  padding: 11px 15px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+}
+
+.advisor-bubble.user {
+  background: linear-gradient(135deg, #1d4ed8, #0284c7);
+  color: #ffffff;
+  border-radius: 16px 16px 4px 16px;
+}
+
+.advisor-bubble.assistant {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px 16px 16px 4px;
+}
+
+.advisor-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.advisor-source-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.advisor-source-pill.hindsight {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.advisor-source-pill.sql {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.advisor-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 10px 16px 0;
+  background: #ffffff;
+  border-top: 1px solid #eef2f6;
+}
+
+.advisor-prompt-chip {
+  width: auto !important;
+  margin: 0 !important;
+  padding: 6px 12px !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  border-radius: 999px !important;
+  background: #f1f5f9 !important;
+  color: #1e3a8a !important;
+  border: 1px solid #dbeafe !important;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.advisor-prompt-chip:hover:not(:disabled) {
+  background: #dbeafe !important;
+  transform: translateY(-1px);
+}
+
+.advisor-composer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px 14px;
+  background: #ffffff;
+}
+
+.advisor-input {
+  flex: 1;
+  margin: 0 !important;
+  padding: 11px 16px !important;
+  border-radius: 999px !important;
+  border: 1px solid #cbd5e1 !important;
+  background: #f8fafc !important;
+  font-size: 13.5px !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.advisor-input:focus {
+  outline: none;
+  background: #ffffff !important;
+  border-color: #1d4ed8 !important;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.14);
+}
+
+.advisor-send-btn {
+  width: 42px !important;
+  height: 42px !important;
+  min-width: 42px;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  border: none !important;
+  background: linear-gradient(135deg, #1d4ed8, #0284c7) !important;
+  color: #ffffff !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.28);
+  transition: opacity 0.15s ease, transform 0.12s ease;
+}
+
+.advisor-send-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.advisor-send-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.advisor-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 12px 16px;
+}
+
+.advisor-typing span {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #64748b;
+  animation: advisorBounce 1.2s infinite ease-in-out;
+}
+
+.advisor-typing span:nth-child(2) { animation-delay: 0.16s; }
+.advisor-typing span:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes advisorBounce {
+  0%, 80%, 100% { transform: scale(0.7); opacity: 0.45; }
+  40% { transform: scale(1); opacity: 1; }
+}

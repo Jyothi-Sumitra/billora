@@ -18,6 +18,7 @@ const DeveloperConsolePage = lazy(() => import('./pages/DeveloperConsolePage').t
 const SettingsPage = lazy(() => import('./pages/settings/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const SubscriptionPage = lazy(() => import('./pages/SubscriptionPage').then((m) => ({ default: m.SubscriptionPage })));
 const VoucherSettingsPage = lazy(() => import('./pages/VoucherSettingsPage').then((m) => ({ default: m.VoucherSettingsPage })));
+const AIAdvisorPage = lazy(() => import('./pages/AIAdvisorPage').then((m) => ({ default: m.AIAdvisorPage })));
 
 // Prevent mouse-wheel/trackpad scrolling from silently changing focused number inputs (e.g. payment amounts)
 document.addEventListener(
@@ -609,6 +610,7 @@ function App() {
       <Route path="/party-ledger" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/accounts" element={<ProtectedRoute permission="ledger.read"><CustomerAccountsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/reports" element={<ProtectedRoute permission="reports.read"><CustomerAccountsPage Shell={RoleShell} defaultTab="outstanding" /></ProtectedRoute>} />
+      <Route path="/ai-advisor" element={<ProtectedRoute permission="reports.read"><RoleShell><AIAdvisorPage /></RoleShell></ProtectedRoute>} />
       <Route path="/payments" element={<ProtectedRoute permission="payments.read"><PaymentsPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/subscription" element={<ProtectedRoute allowedRoles={['ADMIN']} permission="settings.manage"><SubscriptionPage Shell={RoleShell} /></ProtectedRoute>} />
       <Route path="/products" element={<ProtectedRoute permission="products.read"><Catalogue kind="products" /></ProtectedRoute>} />
