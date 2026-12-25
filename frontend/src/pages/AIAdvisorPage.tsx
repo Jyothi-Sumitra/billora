@@ -161,6 +161,7 @@ export function AIAdvisorPage() {
     setQuestion('');
     setAsking(true);
     try {
+      const history = messages.slice(-6).map((m) => ({ role: m.role, text: m.text }));
       const res = await api<{
         answer: string;
         engine: 'hindsight' | 'sql_analytics';
@@ -168,7 +169,7 @@ export function AIAdvisorPage() {
         invoice_count: number;
       }>('/api/insights/ask', {
         method: 'POST',
-        body: JSON.stringify({ question: clean, financial_year: fy }),
+        body: JSON.stringify({ question: clean, financial_year: fy, history }),
       });
       setMessages((prev) => [
         ...prev,
